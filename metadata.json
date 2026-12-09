@@ -1,0 +1,6 @@
+{
+  "name": "دادبان — سامانه هوشمند احراز هویت و کنترل تردد گیت",
+  "description": "رابط کاربری مدرن و یکپارچه سامانه بیومتریک احراز هویت، نوبت‌دهی و کنترل گیت دادبان با حفظ کامل روند پردازش‌ها و اندپوینت‌های سرور.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
