@@ -1,5 +1,6 @@
 import type {
   ActiveView,
+  BranchVisualMeta,
   FaceRect,
   GateConfig,
   KioskBranch,
@@ -642,6 +643,108 @@ export function buildTouchCompanions(count: number): KioskCompanion[] {
     relation: 'همراه',
     description: 'ثبت لمسی در کیوسک',
   }));
+}
+
+const BRANCH_PALETTE: Omit<BranchVisualMeta, 'number'>[] = [
+  {
+    colorName: 'آبی',
+    accentHex: '#38BDF8',
+    badgeBgClass: 'bg-sky-500 text-slate-950',
+    borderClass: 'border-sky-500/45 hover:border-sky-400',
+    textClass: 'text-sky-300',
+    iconKey: 'scale',
+  },
+  {
+    colorName: 'سبز',
+    accentHex: '#34D399',
+    badgeBgClass: 'bg-emerald-500 text-slate-950',
+    borderClass: 'border-emerald-500/45 hover:border-emerald-400',
+    textClass: 'text-emerald-300',
+    iconKey: 'file',
+  },
+  {
+    colorName: 'زرد',
+    accentHex: '#FBBF24',
+    badgeBgClass: 'bg-amber-400 text-slate-950',
+    borderClass: 'border-amber-400/50 hover:border-amber-300',
+    textClass: 'text-amber-300',
+    iconKey: 'gavel',
+  },
+  {
+    colorName: 'بنفش',
+    accentHex: '#C084FC',
+    badgeBgClass: 'bg-purple-400 text-slate-950',
+    borderClass: 'border-purple-400/45 hover:border-purple-300',
+    textClass: 'text-purple-300',
+    iconKey: 'clipboard',
+  },
+  {
+    colorName: 'نارنجی',
+    accentHex: '#FB923C',
+    badgeBgClass: 'bg-orange-400 text-slate-950',
+    borderClass: 'border-orange-400/45 hover:border-orange-300',
+    textClass: 'text-orange-300',
+    iconKey: 'shield',
+  },
+  {
+    colorName: 'فیروزه‌ای',
+    accentHex: '#2DD4BF',
+    badgeBgClass: 'bg-teal-400 text-slate-950',
+    borderClass: 'border-teal-400/45 hover:border-teal-300',
+    textClass: 'text-teal-300',
+    iconKey: 'heart',
+  },
+];
+
+/**
+ * Deterministic number, color, and icon assignment for branches so elderly / low-literacy
+ * visitors can match numbers and colors between kiosk screen, thermal receipt, and hallway signs.
+ */
+export function getBranchVisualMeta(index: number): BranchVisualMeta {
+  const safeIndex = Math.max(0, Math.trunc(index));
+  const palette = BRANCH_PALETTE[safeIndex % BRANCH_PALETTE.length];
+  return {
+    ...palette,
+    number: safeIndex + 1,
+  };
+}
+
+/**
+ * Normalizes any National ID card placement orientation (0°, 90°, 180°, 270°, tilted)
+ * so upright portrait extraction succeeds regardless of how the card was placed in the tray.
+ */
+export function autoNormalizeCardAngle(detectedDeg: number): number {
+  const mod = ((Math.round(detectedDeg / 90) * 90) % 360 + 360) % 360;
+  return mod === 0 ? 0 : (360 - mod) % 360;
+}
+
+/**
+ * Determines whether automatic guard/assistant alert should be sent via SignalR.
+ */
+export function shouldAutoTriggerGuardAlert(params: {
+  consecutiveFailures: number;
+  idleSecondsInStage: number;
+  maxPatienceSeconds?: number;
+}): boolean {
+  if (params.consecutiveFailures >= 2) return true;
+  if (
+    typeof params.maxPatienceSeconds === 'number' &&
+    params.idleSecondsInStage >= params.maxPatienceSeconds
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Protects shaky hands from accidental double-taps on touchscreens.
+ */
+export function isTouchDebounced(
+  lastTapMs: number,
+  nowMs: number,
+  cooldownMs = 650
+): boolean {
+  return nowMs - lastTapMs < cooldownMs;
 }
 
 export function generateAppConfigXml(config: GateConfig): string {

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_CONFIG,
+  autoNormalizeCardAngle,
   buildDerivedConfigFromIp,
   buildKioskBranchesUrl,
   buildKioskCompareUrl,
@@ -19,15 +20,18 @@ import {
   classifyDocumentSignature,
   extractServerIp,
   generateAppConfigXml,
+  getBranchVisualMeta,
   getPersianDateTime,
   getTimeNow,
   isConfigValid,
   isFaceCentered,
   isFrameCorrupted,
+  isTouchDebounced,
   normalizeRotation,
   parseVerificationResponse,
   parseViewFromHash,
   selectSharpestFrame,
+  shouldAutoTriggerGuardAlert,
   toPersianNumbers,
   viewToHash,
 } from './kioskLogic';
@@ -258,4 +262,25 @@ test('hash routing and touch-only companions work for full-screen kiosk terminal
   assert.equal(comps[0].fullName, 'همراه ۱');
   assert.equal(comps[1].fullName, 'همراه ۲');
   assert.equal(buildTouchCompanions(0).length, 0);
+});
+
+test('senior accessibility helpers: branch visual meta, 4-way card orientation, guard alert trigger, and touch debounce', () => {
+  const b0 = getBranchVisualMeta(0);
+  const b1 = getBranchVisualMeta(1);
+  assert.equal(b0.number, 1);
+  assert.equal(b0.colorName, 'آبی');
+  assert.equal(b1.number, 2);
+  assert.equal(b1.colorName, 'سبز');
+
+  assert.equal(autoNormalizeCardAngle(0), 0);
+  assert.equal(autoNormalizeCardAngle(180), 180);
+  assert.equal(autoNormalizeCardAngle(90), 270);
+  assert.equal(autoNormalizeCardAngle(270), 90);
+
+  assert.equal(shouldAutoTriggerGuardAlert({ consecutiveFailures: 1, idleSecondsInStage: 5, maxPatienceSeconds: 20 }), false);
+  assert.equal(shouldAutoTriggerGuardAlert({ consecutiveFailures: 2, idleSecondsInStage: 0 }), true);
+  assert.equal(shouldAutoTriggerGuardAlert({ consecutiveFailures: 0, idleSecondsInStage: 25, maxPatienceSeconds: 25 }), true);
+
+  assert.equal(isTouchDebounced(1000, 1200, 650), true);
+  assert.equal(isTouchDebounced(1000, 1700, 650), false);
 });

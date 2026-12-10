@@ -1,17 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Building2,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   CheckCircle2,
-  ChevronDown,
-  CreditCard,
+  ClipboardList,
   DoorOpen,
+  FileText,
+  Gavel,
+  HandHelping,
+  HeartHandshake,
   LayoutGrid,
   Loader2,
   MapPin,
   Printer,
+  Scale,
   Settings2,
-  UserCheck,
+  ShieldAlert,
+  ShieldCheck,
   Users,
+  Volume2,
+  VolumeX,
   Wifi,
   WifiOff,
   X,
@@ -19,19 +29,24 @@ import {
 } from 'lucide-react';
 import { CARD_SAMPLE_URL, EMBLEM_URL, VISITOR_SAMPLE_URL } from '../core/assets';
 import {
+  autoNormalizeCardAngle,
   buildOpenGateUrl,
   buildPreRegisterPayload,
   buildTouchCompanions,
   buildUploadUrl,
+  getBranchVisualMeta,
   getPersianDateTime,
   getTimeNow,
   isFrameCorrupted,
+  isTouchDebounced,
   selectSharpestFrame,
+  shouldAutoTriggerGuardAlert,
   toPersianNumbers,
 } from '../core/kioskLogic';
 import type {
   ActiveView,
   AutoKioskStage,
+  BranchVisualMeta,
   CapturedFaceCandidate,
   EndpointTrace,
   GateConfig,
@@ -42,6 +57,7 @@ import type {
   SignalConnectionState,
   VerificationResult,
 } from '../core/types';
+import { HandCardSlotAnimation } from './HandCardSlotAnimation';
 import { ThermalReceipt } from './ThermalReceipt';
 import {
   computeCanvasMetrics,
@@ -49,9 +65,15 @@ import {
   fetchKioskConfig,
   imageUrlToCroppedDataUrls,
   sendBiometricPackage,
+  sendGuardHelpAlert,
   submitPreRegister,
   triggerOpenGate,
 } from '../services/gateApi';
+import {
+  STAGE_VOICE_PROMPTS,
+  speakPersianCalm,
+  stopPersianVoice,
+} from '../utils/kioskVoice';
 
 interface AutoKioskScreenProps {
   variant: KioskScreenVariant;
@@ -64,12 +86,31 @@ interface AutoKioskScreenProps {
 
 const COMPANION_COUNTS = [0, 1, 2, 3, 4] as const;
 
+function renderBranchIcon(iconKey: BranchVisualMeta['iconKey'], className: string) {
+  switch (iconKey) {
+    case 'scale':
+      return <Scale className={className} aria-hidden="true" />;
+    case 'file':
+      return <FileText className={className} aria-hidden="true" />;
+    case 'gavel':
+      return <Gavel className={className} aria-hidden="true" />;
+    case 'clipboard':
+      return <ClipboardList className={className} aria-hidden="true" />;
+    case 'shield':
+      return <ShieldCheck className={className} aria-hidden="true" />;
+    case 'heart':
+      return <HeartHandshake className={className} aria-hidden="true" />;
+  }
+}
+
 /**
- * Full-screen (100dvh), zero-chrome, hands-free & touch-only Kiosk Screen.
- * - No keyboard or mouse required.
- * - Zero extra info, zero navigation bar, zero technical telemetry.
- * - variant="express": Stand in front -> auto face capture -> place National ID in under-monitor tray -> auto verify -> gate opens -> auto reset.
- * - variant="branch":  Same automatic biometric flow -> after verification, full-screen touch-only destination branch selection -> PreRegister -> gate opens -> auto reset.
+ * Full-screen (100dvh), zero-chrome, senior-accessible hands-free & touch-only Kiosk Screen.
+ * - Calm Persian Voice Guidance (fa-IR) with single automatic pause repeat
+ * - Universal traffic-light color coding (Green = OK/Pass, Amber = Wait/Prepare, Red = Retry)
+ * - Animated Hand + Card slot visual & 4-way National ID auto-rotation
+ * - Numbered, color-coded, and audio-readable destination branches (Page 2)
+ * - Large "نیاز به کمک" button + automatic SignalR guard alert on 2 consecutive failures or timeout
+ * - Shaky-hand touch debouncing (650ms) and generous timers for elderly / wheelchair visitors
  */
 export function AutoKioskScreen({
   variant,
@@ -87,12 +128,27 @@ export function AutoKioskScreen({
   // Verification + selected branch state
   const [verifyData, setVerifyData] = useState<VerificationResult | null>(null);
   const [selectedRecord, setSelectedRecord] = useState<KioskQueueRecord | null>(null);
+  const [selectedVisualMeta, setSelectedVisualMeta] = useState<BranchVisualMeta | null>(null);
   const [companionCount, setCompanionCount] = useState<number>(0);
   const [submittingBranchId, setSubmittingBranchId] = useState<string>('');
   const [rejectReason, setRejectReason] = useState<string>('');
   const [cycleId, setCycleId] = useState<number>(0);
 
-  // Discreet technician overlay menu & receipt preview modal (zero text on kiosk surface)
+  // Accessibility: Voice guidance, captions, touch debounce, failure counter & guard alert
+  const [voiceMuted, setVoiceMuted] = useState<boolean>(false);
+  const [activeVoiceCaption, setActiveVoiceCaption] = useState<string>(
+    STAGE_VOICE_PROMPTS.detecting_face
+  );
+  const [consecutiveFailures, setConsecutiveFailures] = useState<number>(0);
+  const [guardHelpModal, setGuardHelpModal] = useState<{
+    reason: 'visitor_button' | 'consecutive_failures' | 'timeout';
+  } | null>(null);
+  const [interactionNonce, setInteractionNonce] = useState<number>(0);
+  const [normalizedCardDeg] = useState<number>(() =>
+    autoNormalizeCardAngle(config.madrakCameraRotationCart)
+  );
+
+  // Discreet technician overlay menu & receipt preview modal
   const [operatorMenuOpen, setOperatorMenuOpen] = useState<boolean>(false);
   const [receiptPreviewOpen, setReceiptPreviewOpen] = useState<boolean>(false);
   const [previewSampleType, setPreviewSampleType] = useState<'express' | 'branch'>(variant);
@@ -103,17 +159,35 @@ export function AutoKioskScreen({
   const streamRef = useRef<MediaStream | null>(null);
   const mountedRef = useRef<boolean>(true);
   const bestFaceRef = useRef<CapturedFaceCandidate | null>(null);
-  const busyRef = useRef<boolean>(false);
+  const pipelineTokenRef = useRef<number>(0);
   const operatorMenuRef = useRef<boolean>(false);
+  const lastTapMsRef = useRef<number>(0);
+  const autoGuardTriggeredRef = useRef<boolean>(false);
+  const stageRef = useRef<AutoKioskStage>(stage);
+  const consecutiveFailuresRef = useRef<number>(consecutiveFailures);
+  const voiceMutedRef = useRef<boolean>(voiceMuted);
 
   useEffect(() => {
-    operatorMenuRef.current = operatorMenuOpen || receiptPreviewOpen;
-  }, [operatorMenuOpen, receiptPreviewOpen]);
+    stageRef.current = stage;
+  }, [stage]);
+
+  useEffect(() => {
+    consecutiveFailuresRef.current = consecutiveFailures;
+  }, [consecutiveFailures]);
+
+  useEffect(() => {
+    voiceMutedRef.current = voiceMuted;
+  }, [voiceMuted]);
+
+  useEffect(() => {
+    operatorMenuRef.current = operatorMenuOpen || receiptPreviewOpen || guardHelpModal !== null;
+  }, [operatorMenuOpen, receiptPreviewOpen, guardHelpModal]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      stopPersianVoice();
     };
   }, []);
 
@@ -155,7 +229,6 @@ export function AutoKioskScreen({
         setWebcamReady(true);
       })
       .catch(() => {
-        // Fallback smoothly to built-in optical preview when no physical webcam exists
         if (!cancelled) setWebcamReady(false);
       });
 
@@ -180,12 +253,85 @@ export function AutoKioskScreen({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  // Trigger Guard / Assistant Alert (via SignalR + /api/Kiosk/Health)
+  // Uses refs for stage/consecutiveFailures/voiceMuted so its identity remains stable across pipeline stages.
+  const triggerGuardHelp = useCallback(
+    async (
+      reason: 'visitor_button' | 'consecutive_failures' | 'timeout',
+      failuresOverride?: number
+    ) => {
+      const failures = failuresOverride ?? consecutiveFailuresRef.current;
+      const currentStage = stageRef.current;
+      setGuardHelpModal({ reason });
+      setActiveVoiceCaption(STAGE_VOICE_PROMPTS.help_requested);
+      speakPersianCalm(STAGE_VOICE_PROMPTS.help_requested, {
+        muted: voiceMutedRef.current,
+        tone: 'alert',
+      });
+
+      const res = await sendGuardHelpAlert(config, {
+        reason,
+        stage: currentStage,
+        consecutiveFailures: failures,
+      });
+
+      const reasonLabel =
+        reason === 'visitor_button'
+          ? 'فشار دکمه نیاز به کمک توسط مراجع'
+          : reason === 'consecutive_failures'
+            ? `هشدار خودکار پس از ${failures} بار خطای پیاپی احراز هویت`
+            : 'هشدار خودکار تاخیر طولانی مراجع در کیوسک';
+
+      onTrace({
+        method: 'WS',
+        url: res.url,
+        detail: reasonLabel,
+        status: res.ok ? 'ok' : 'error',
+        responsePreview: `HELP_NEEDED (${reason})`,
+      });
+      onLog('WARN', `${reasonLabel} — به نگهبانی و اپراتور باجه اطلاع داده شد.`);
+    },
+    [config, onLog, onTrace]
+  );
+
+  // Step-by-step Persian Voice Guidance + single automatic repeat if visitor pauses
+  useEffect(() => {
+    if (operatorMenuOpen || receiptPreviewOpen || guardHelpModal !== null) return;
+
+    const prompt = STAGE_VOICE_PROMPTS[stage];
+    const tone: 'prompt' | 'success' | 'alert' =
+      stage === 'gate_open' || stage === 'select_branch'
+        ? 'success'
+        : stage === 'rejected'
+          ? 'alert'
+          : 'prompt';
+
+    setActiveVoiceCaption(prompt);
+    speakPersianCalm(prompt, { muted: voiceMuted, tone });
+
+    // Repeat once automatically if the visitor pauses on awaiting_card or select_branch
+    let repeatTimer: number | undefined;
+    if (stage === 'awaiting_card' || stage === 'select_branch') {
+      const repeatDelayMs = stage === 'awaiting_card' ? 3600 : 6500;
+      repeatTimer = window.setTimeout(() => {
+        if (!mountedRef.current || operatorMenuRef.current) return;
+        speakPersianCalm(prompt, { muted: voiceMuted, tone });
+      }, repeatDelayMs);
+    }
+
+    return () => {
+      if (repeatTimer) window.clearTimeout(repeatTimer);
+    };
+  }, [stage, cycleId, voiceMuted, operatorMenuOpen, receiptPreviewOpen, guardHelpModal]);
+
   const restartCycle = useCallback(() => {
-    busyRef.current = false;
+    pipelineTokenRef.current += 1;
     bestFaceRef.current = null;
+    autoGuardTriggeredRef.current = false;
     setCapturedCount(0);
     setVerifyData(null);
     setSelectedRecord(null);
+    setSelectedVisualMeta(null);
     setCompanionCount(0);
     setSubmittingBranchId('');
     setRejectReason('');
@@ -195,6 +341,8 @@ export function AutoKioskScreen({
 
   // Reset immediately when switching between Page 1 (express) and Page 2 (branch)
   useEffect(() => {
+    setConsecutiveFailures(0);
+    setGuardHelpModal(null);
     restartCycle();
   }, [variant, restartCycle]);
 
@@ -286,44 +434,53 @@ export function AutoKioskScreen({
     [config, variant, onLog, onTrace]
   );
 
-  // Automatic Hands-Free State Machine:
-  // 1) detecting_face -> capturing_face (5 frames, sharpest selected)
-  // 2) awaiting_card (under-monitor slot guidance -> automatic card detection)
-  // 3) verifying (POST /api/Kiosk/Verify or legacy /ImageUpload/upload)
-  // 4) express -> gate_open -> auto reset | branch -> select_branch (touch-only)
+  // Automatic Hands-Free State Machine with generous patient timings for seniors
   useEffect(() => {
     let cancelled = false;
+    const myToken = ++pipelineTokenRef.current;
+    const isStale = () => cancelled || !mountedRef.current || myToken !== pipelineTokenRef.current;
+
     const sleep = (ms: number) =>
       new Promise<void>((resolve) => {
         window.setTimeout(resolve, ms);
       });
 
-    const waitWhileOperatorMenuOpen = async () => {
-      while (!cancelled && operatorMenuRef.current) {
+    const waitWhileModalOpen = async () => {
+      while (!isStale() && operatorMenuRef.current) {
         await sleep(250);
       }
     };
 
     const runAutomaticPipeline = async () => {
-      if (busyRef.current) return;
-      busyRef.current = true;
-
-      // Step 1A: Visitor steps in front of the kiosk -> automatic face lock
-      await sleep(1400);
-      await waitWhileOperatorMenuOpen();
-      if (cancelled || !mountedRef.current) return;
+      // Step 1A: Visitor steps in front of the kiosk -> automatic face alignment
+      await sleep(1600);
+      await waitWhileModalOpen();
+      if (isStale()) return;
 
       // Step 1B: Automatic 5-frame sharpness capture
       setStage('capturing_face');
       const frames: CapturedFaceCandidate[] = [];
       for (let i = 1; i <= 5; i++) {
         await sleep(260);
-        if (cancelled || !mountedRef.current) return;
+        if (isStale()) return;
         const candidate = await captureSingleFaceFrame(i);
         if (candidate === 'corrupted') {
           setRejectReason('تصویر دوربین واضح نیست؛ لطفاً مجدداً مقابل دوربین قرار بگیرید');
           setStage('rejected');
-          await sleep(3200);
+          setConsecutiveFailures((prev) => {
+            const next = prev + 1;
+            if (
+              shouldAutoTriggerGuardAlert({
+                consecutiveFailures: next,
+                idleSecondsInStage: 0,
+              })
+            ) {
+              void triggerGuardHelp('consecutive_failures', next);
+            }
+            return next;
+          });
+          await sleep(4200);
+          await waitWhileModalOpen();
           if (!cancelled && mountedRef.current) restartCycle();
           return;
         }
@@ -332,24 +489,24 @@ export function AutoKioskScreen({
       }
 
       const best = selectSharpestFrame(frames);
-      if (!best || cancelled || !mountedRef.current) return;
+      if (!best || isStale()) return;
       bestFaceRef.current = best.best;
       onLog('INFO', `چهره مراجع به‌صورت خودکار ثبت شد (فریم #${best.best.id}).`);
 
-      // Step 2: Guide visitor to place National ID in tray beneath monitor -> auto capture
+      // Step 2: Generous patient wait (5.2s) for elderly visitor to place National ID in under-monitor slot
       setStage('awaiting_card');
-      await sleep(3200);
-      await waitWhileOperatorMenuOpen();
-      if (cancelled || !mountedRef.current) return;
+      await sleep(5200);
+      await waitWhileModalOpen();
+      if (isStale()) return;
 
-      // Step 3: Biometric verification via POST /api/Kiosk/Verify (or legacy /ImageUpload/upload)
+      // Step 3: Biometric verification + 4-way card orientation auto-normalization
       setStage('verifying');
       const docImages = await imageUrlToCroppedDataUrls(
         CARD_SAMPLE_URL,
         { rx: 0.23, ry: 0.4, rw: 0.16, rh: 0.34 },
-        0
+        autoNormalizeCardAngle(config.madrakCameraRotationCart)
       );
-      if (cancelled || !mountedRef.current) return;
+      if (isStale()) return;
 
       const uploadUrl = buildUploadUrl(config, 'Cart');
       const response = await sendBiometricPackage({
@@ -360,7 +517,7 @@ export function AutoKioskScreen({
         docFullDataUrl: docImages.fullDataUrl,
         docCropDataUrl: docImages.cropDataUrl,
       });
-      if (cancelled || !mountedRef.current) return;
+      if (isStale()) return;
 
       onTrace({
         method: 'POST',
@@ -378,12 +535,28 @@ export function AutoKioskScreen({
         setRejectReason(msg);
         setStage('rejected');
         onLog('WARN', `عدم تائید در کیوسک خودکار: ${msg}`);
-        await sleep(3800);
+
+        setConsecutiveFailures((prev) => {
+          const next = prev + 1;
+          if (
+            shouldAutoTriggerGuardAlert({
+              consecutiveFailures: next,
+              idleSecondsInStage: 0,
+            })
+          ) {
+            void triggerGuardHelp('consecutive_failures', next);
+          }
+          return next;
+        });
+
+        await sleep(4500);
+        await waitWhileModalOpen();
         if (!cancelled && mountedRef.current) restartCycle();
         return;
       }
 
-      // Approved!
+      // Approved! Reset failure streak
+      setConsecutiveFailures(0);
       setVerifyData(response.parsed);
       onLog(
         'INFO',
@@ -391,41 +564,103 @@ export function AutoKioskScreen({
       );
 
       if (variant === 'express') {
-        // Page 1: Express Gate — Open door immediately & show full-screen approval
         await actuateGate(response.parsed.gateOpened);
-        if (cancelled || !mountedRef.current) return;
+        if (isStale()) return;
         setStage('gate_open');
-        await sleep(5200);
+        await sleep(6500);
+        await waitWhileModalOpen();
         if (!cancelled && mountedRef.current) restartCycle();
         return;
       }
 
       // Page 2: Branch Selection Gate — Show full-screen touch-only destination branches
-      setStage('select_branch');
-      busyRef.current = false;
+      if (!isStale()) {
+        setStage('select_branch');
+      }
     };
 
-    runAutomaticPipeline();
+    void runAutomaticPipeline();
 
     return () => {
       cancelled = true;
-      busyRef.current = false;
     };
-  }, [cycleId, variant, config, captureSingleFaceFrame, actuateGate, onLog, onTrace, restartCycle]);
+  }, [
+    cycleId,
+    variant,
+    config,
+    captureSingleFaceFrame,
+    actuateGate,
+    onLog,
+    onTrace,
+    restartCycle,
+    triggerGuardHelp,
+  ]);
 
-  // Safety auto-reset timeout if visitor walks away on Page 2 branch selection screen (35s)
+  // Generous 60s timeout + prolonged inactivity automatic guard alert on Page 2 branch selection
   useEffect(() => {
-    if (stage !== 'select_branch' || operatorMenuOpen) return;
-    const timer = window.setTimeout(() => {
+    if (stage !== 'select_branch' || operatorMenuOpen || receiptPreviewOpen || guardHelpModal !== null) {
+      return;
+    }
+
+    const warnTimer = window.setTimeout(() => {
+      if (
+        !autoGuardTriggeredRef.current &&
+        shouldAutoTriggerGuardAlert({
+          consecutiveFailures: 0,
+          idleSecondsInStage: 45,
+          maxPatienceSeconds: 45,
+        })
+      ) {
+        autoGuardTriggeredRef.current = true;
+        void triggerGuardHelp('timeout', consecutiveFailures);
+      }
+    }, 45000);
+
+    const resetTimer = window.setTimeout(() => {
       restartCycle();
-    }, 35000);
-    return () => window.clearTimeout(timer);
-  }, [stage, operatorMenuOpen, companionCount, restartCycle]);
+    }, 60000);
+
+    return () => {
+      window.clearTimeout(warnTimer);
+      window.clearTimeout(resetTimer);
+    };
+  }, [
+    stage,
+    operatorMenuOpen,
+    receiptPreviewOpen,
+    guardHelpModal,
+    companionCount,
+    interactionNonce,
+    consecutiveFailures,
+    triggerGuardHelp,
+    restartCycle,
+  ]);
+
+  const markTouchAccepted = (): boolean => {
+    const now = Date.now();
+    if (isTouchDebounced(lastTapMsRef.current, now, 650)) {
+      return false;
+    }
+    lastTapMsRef.current = now;
+    setInteractionNonce((n) => n + 1);
+    return true;
+  };
+
+  // Speak a specific branch tile aloud without selecting it (for low-literacy visitors)
+  const handleSpeakBranch = (branch: KioskBranch, meta: BranchVisualMeta) => {
+    if (!markTouchAccepted()) return;
+    const text = `مرکز شماره ${toPersianNumbers(meta.number)}، رنگ ${meta.colorName}، ${branch.name}، ${branch.building}، ${branch.floor}`;
+    setActiveVoiceCaption(text);
+    speakPersianCalm(text, { muted: voiceMuted, tone: 'prompt', rate: 0.85 });
+  };
 
   // Page 2 Touch Handler: Visitor taps a destination branch tile -> POST /api/Kiosk/PreRegister -> Open Gate
-  const handleTouchBranch = async (branch: KioskBranch) => {
+  const handleTouchBranch = async (branch: KioskBranch, meta: BranchVisualMeta) => {
     if (submittingBranchId || !verifyData) return;
+    if (!markTouchAccepted()) return;
+
     setSubmittingBranchId(branch.id);
+    setSelectedVisualMeta(meta);
 
     const turnNum = Number.parseInt(verifyData.ticketNumber, 10) || 1001;
     const built = buildPreRegisterPayload({
@@ -445,7 +680,7 @@ export function AutoKioskScreen({
       onTrace({
         method: 'POST',
         url: res.url,
-        detail: `انتخاب لمسی شعبه (${branch.name}) · همراهان: ${companionCount}`,
+        detail: `انتخاب لمسی شعبه (${branch.name} · شماره ${meta.number}) · همراهان: ${companionCount}`,
         status: res.ok ? 'ok' : 'error',
         responsePreview: res.rawBody || res.error,
       });
@@ -453,10 +688,9 @@ export function AutoKioskScreen({
         setSelectedRecord(res.record);
         onLog(
           'INFO',
-          `مرکز مراجعه «${branch.name}» ثبت و با صف باجه همگام‌سازی شد (همراهان: ${companionCount}).`
+          `مرکز مراجعه «${branch.name}» (مرکز ${toPersianNumbers(meta.number)} ${meta.colorName}) ثبت و با صف باجه همگام‌سازی شد.`
         );
       } else {
-        // Fallback visual record so gate still opens cleanly
         setSelectedRecord({
           id: verifyData.queueRecordId || `gq-${turnNum}`,
           entryId: verifyData.entryId ?? 0,
@@ -484,7 +718,7 @@ export function AutoKioskScreen({
       if (mountedRef.current) {
         restartCycle();
       }
-    }, 6000);
+    }, 6500);
   };
 
   const serverStatusLabel =
@@ -520,9 +754,13 @@ export function AutoKioskScreen({
           : undefined,
         hostName: selectedRecord?.hostName,
         companionsCount: selectedRecord?.companionsCount,
+        branchVisualNumber: selectedVisualMeta?.number,
+        branchColorName: selectedVisualMeta?.colorName,
+        branchColorHex: selectedVisualMeta?.accentHex,
       }
     : null;
 
+  const firstBranchMeta = getBranchVisualMeta(0);
   const sampleReceiptForModal: ReceiptRecord = {
     ticketNumber: '1319',
     entryId: 154,
@@ -539,9 +777,48 @@ export function AutoKioskScreen({
           departmentLocation: `${branches[0]?.building || 'ساختمان مرکزی'} · ${branches[0]?.floor || 'طبقه دوم'} · اتاق ${toPersianNumbers(branches[0]?.roomRange || '201-204')}`,
           hostName: branches[0]?.defaultHost || 'دکتر کریمی',
           companionsCount: 1,
+          branchVisualNumber: firstBranchMeta.number,
+          branchColorName: firstBranchMeta.colorName,
+          branchColorHex: firstBranchMeta.accentHex,
         }
       : {}),
   };
+
+  // Universal Traffic-Light Color Coding for Elderly / Low-Literacy Visitors:
+  // Green = Correct / Pass, Amber = Wait / Prepare, Red = Retry
+  const trafficLight =
+    stage === 'gate_open' || stage === 'select_branch' || stage === 'capturing_face'
+      ? {
+          tone: 'green' as const,
+          badgeClass: 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200',
+          dotClass: 'bg-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.9)]',
+          label:
+            stage === 'gate_open'
+              ? 'سبز · تائید شد، لطفاً عبور کنید'
+              : stage === 'select_branch'
+                ? 'سبز · هویت شما تائید شد'
+                : 'سبز · چهره شناسایی شد، ثابت بمانید',
+        }
+      : stage === 'rejected'
+        ? {
+            tone: 'red' as const,
+            badgeClass: 'border-red-400/60 bg-red-500/20 text-red-200',
+            dotClass: 'bg-red-400 shadow-[0_0_12px_rgba(248,113,113,0.9)]',
+            label: 'قرمز · لطفاً دوباره تلاش کنید',
+          }
+        : {
+            tone: 'amber' as const,
+            badgeClass: 'border-amber-400/60 bg-amber-500/20 text-amber-200',
+            dotClass: 'bg-amber-400 shadow-[0_0_12px_rgba(251,191,36,0.9)]',
+            label: 'زرد · کمی صبر کنید و راهنما را دنبال کنید',
+          };
+
+  const showFloatingHelpButton =
+    stage === 'detecting_face' ||
+    stage === 'capturing_face' ||
+    stage === 'awaiting_card' ||
+    stage === 'verifying' ||
+    stage === 'rejected';
 
   return (
     <div
@@ -549,16 +826,41 @@ export function AutoKioskScreen({
       data-auto-kiosk-variant={variant}
       data-auto-kiosk-stage={stage}
     >
-      {/* Corner Status & Discreet Operator Trigger (Icon-only, zero text clutter) */}
+      {/* Top-Left Corner Controls: Operator Menu + Live Server Status + Calm Voice Mute Toggle */}
       <div className="fixed top-4 left-4 z-40 flex items-center gap-2">
         <button
           type="button"
           onClick={() => setOperatorMenuOpen(true)}
           aria-label="منوی اپراتور کیوسک"
           title="تغییر صفحه کیوسک / تنظیمات"
-          className="flex h-9 w-9 items-center justify-center rounded-full border border-slate-700/40 bg-slate-900/40 text-slate-400 opacity-25 backdrop-blur-sm transition-opacity hover:opacity-95 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+          className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-700/40 bg-slate-900/50 text-slate-300 opacity-35 backdrop-blur-sm transition-opacity hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
         >
           <LayoutGrid className="h-4 w-4" aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setVoiceMuted((prev) => {
+              const next = !prev;
+              if (next) stopPersianVoice();
+              return next;
+            });
+          }}
+          aria-label={voiceMuted ? 'وصل راهنمای صوتی فارسی' : 'قطع راهنمای صوتی فارسی'}
+          aria-pressed={!voiceMuted}
+          title={voiceMuted ? 'صدای راهنما قطع است' : 'راهنمای صوتی فارسی روشن است'}
+          className={`flex h-10 w-10 items-center justify-center rounded-full border backdrop-blur-sm transition-colors ${
+            voiceMuted
+              ? 'border-slate-700 bg-slate-900/75 text-slate-400'
+              : 'border-amber-400/50 bg-amber-500/15 text-amber-300'
+          }`}
+        >
+          {voiceMuted ? (
+            <VolumeX className="h-4 w-4" aria-hidden="true" />
+          ) : (
+            <Volume2 className="h-4 w-4" aria-hidden="true" />
+          )}
         </button>
 
         <div
@@ -566,7 +868,7 @@ export function AutoKioskScreen({
           aria-label={serverStatusLabel}
           title={serverStatusLabel}
           data-server-status={signalState}
-          className={`flex h-9 w-9 items-center justify-center rounded-full border backdrop-blur-sm transition-colors ${
+          className={`flex h-10 w-10 items-center justify-center rounded-full border backdrop-blur-sm transition-colors ${
             signalState === 'connected'
               ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
               : signalState === 'reconnecting'
@@ -585,8 +887,23 @@ export function AutoKioskScreen({
         </div>
       </div>
 
+      {/* Prominent "نیاز به کمک" Button for Elderly / Low-Literacy Visitors (Camera / Card / Retry stages) */}
+      {showFloatingHelpButton && (
+        <button
+          type="button"
+          onClick={() => {
+            if (!markTouchAccepted()) return;
+            void triggerGuardHelp('visitor_button');
+          }}
+          className="fixed bottom-6 right-6 z-30 flex min-h-[68px] items-center gap-3 rounded-2xl border-2 border-amber-400/75 bg-amber-500 px-6 py-3.5 text-xl font-black text-slate-950 shadow-[0_12px_36px_rgba(245,158,11,0.35)] transition-transform hover:bg-amber-400 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-amber-300"
+        >
+          <HandHelping className="h-7 w-7 shrink-0" aria-hidden="true" />
+          <span>نیاز به کمک</span>
+        </button>
+      )}
+
       {/* =====================================================================
-          STAGE 1: AUTOMATIC FACE DETECTION & 5-FRAME CAPTURE (FULL-BLEED)
+          STAGE 1: AUTOMATIC FACE DETECTION + DISTANCE ARROWS + VOICE CAPTION
           ===================================================================== */}
       {(stage === 'detecting_face' || stage === 'capturing_face') && (
         <div className="relative flex h-full w-full items-center justify-center">
@@ -608,229 +925,306 @@ export function AutoKioskScreen({
             />
           )}
 
-          {/* Cinematic deep radial vignette so ONLY the face reticle and single instruction command attention */}
+          {/* Cinematic radial vignette */}
           <div
             aria-hidden="true"
             className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_46%,transparent_24%,rgba(5,9,20,0.82)_72%,rgba(5,9,20,0.96)_100%)]"
           />
 
-          {/* Top minimal emblem + single instruction */}
-          <div className="pointer-events-none absolute inset-x-0 top-6 z-10 flex flex-col items-center px-6 text-center">
-            <img
-              src={EMBLEM_URL}
-              alt="دادبان"
-              referrerPolicy="no-referrer"
-              className="h-11 w-11 rounded-xl border border-amber-400/30 object-cover opacity-90 shadow-lg"
-            />
-            <h1 className="mt-3.5 text-3xl font-extrabold tracking-tight text-white drop-shadow-md sm:text-4xl">
+          {/* Top Traffic-Light Badge + Simple Heading */}
+          <div className="pointer-events-none absolute inset-x-0 top-5 z-10 flex flex-col items-center px-6 text-center">
+            <div className="flex items-center gap-3">
+              <img
+                src={EMBLEM_URL}
+                alt="دادبان"
+                referrerPolicy="no-referrer"
+                className="h-11 w-11 rounded-xl border border-amber-400/30 object-cover opacity-95 shadow-lg"
+              />
+              <div
+                className={`inline-flex items-center gap-2 rounded-full border px-4 py-1.5 text-sm font-extrabold backdrop-blur-md ${trafficLight.badgeClass}`}
+              >
+                <span className={`h-3 w-3 rounded-full ${trafficLight.dotClass}`} />
+                <span>{trafficLight.label}</span>
+              </div>
+            </div>
+
+            <h1 className="mt-3 text-3xl font-extrabold tracking-tight text-white drop-shadow-md sm:text-4xl">
               {stage === 'capturing_face'
                 ? 'چهره شناسایی شد · لطفاً ثابت بمانید'
-                : 'لطفاً مقابل دوربین بایستید'}
+                : 'لطفاً مستقیم به دوربین نگاه کنید'}
             </h1>
+            <p className="mt-1.5 text-base font-semibold text-amber-200/95">
+              {stage === 'capturing_face'
+                ? 'در حال ثبت تصویر باکیفیت...'
+                : 'در صورت فاصله، کمی نزدیک‌تر بیایید'}
+            </p>
           </div>
 
-          {/* Center Biometric Face Alignment Frame */}
+          {/* Center Biometric Face Alignment Frame + Visual Distance Arrows */}
           <div className="pointer-events-none relative z-10 flex items-center justify-center">
-            <div className="relative -translate-y-12 h-72 w-60 sm:h-88 sm:w-72">
-              <svg viewBox="0 0 240 280" className="h-full w-full" aria-hidden="true">
-                <g
-                  fill="none"
-                  stroke={stage === 'capturing_face' ? '#10B981' : '#F59E0B'}
-                  strokeWidth="4"
-                  strokeLinecap="round"
-                >
-                  <path d="M10 46 V14 Q10 10 14 10 H46" />
-                  <path d="M194 10 H226 Q230 10 230 14 V46" />
-                  <path d="M10 234 V266 Q10 270 14 270 H46" />
-                  <path d="M194 270 H226 Q230 270 230 266 V234" />
-                </g>
-                <ellipse
-                  cx="120"
-                  cy="138"
-                  rx="78"
-                  ry="100"
-                  fill="none"
-                  stroke={
-                    stage === 'capturing_face'
-                      ? 'rgba(16, 185, 129, 0.65)'
-                      : 'rgba(245, 158, 11, 0.5)'
-                  }
-                  strokeWidth="2"
-                  strokeDasharray="7 7"
-                />
-              </svg>
-
-              {stage === 'capturing_face' && (
-                <div className="absolute inset-x-4 inset-y-5 overflow-hidden rounded-2xl">
-                  <div className="animate-scan-sweep h-1 w-full bg-gradient-to-r from-transparent via-emerald-400 to-transparent shadow-[0_0_16px_rgba(16,185,129,0.9)]" />
-                </div>
+            <div className="relative -translate-y-10 flex items-center justify-center">
+              {stage === 'detecting_face' && (
+                <>
+                  <ArrowDown className="absolute -top-9 h-7 w-7 animate-bounce text-amber-400" aria-hidden="true" />
+                  <ArrowUp className="absolute -bottom-9 h-7 w-7 animate-bounce text-amber-400" aria-hidden="true" />
+                  <ArrowLeft className="absolute -right-10 h-7 w-7 animate-pulse text-amber-400" aria-hidden="true" />
+                  <ArrowRight className="absolute -left-10 h-7 w-7 animate-pulse text-amber-400" aria-hidden="true" />
+                </>
               )}
+
+              <div className="relative h-72 w-60 sm:h-84 sm:w-72">
+                <svg viewBox="0 0 240 280" className="h-full w-full" aria-hidden="true">
+                  <g
+                    fill="none"
+                    stroke={stage === 'capturing_face' ? '#10B981' : '#F59E0B'}
+                    strokeWidth="4"
+                    strokeLinecap="round"
+                  >
+                    <path d="M10 46 V14 Q10 10 14 10 H46" />
+                    <path d="M194 10 H226 Q230 10 230 14 V46" />
+                    <path d="M10 234 V266 Q10 270 14 270 H46" />
+                    <path d="M194 270 H226 Q230 270 230 266 V234" />
+                  </g>
+                  <ellipse
+                    cx="120"
+                    cy="138"
+                    rx="78"
+                    ry="100"
+                    fill="none"
+                    stroke={
+                      stage === 'capturing_face'
+                        ? 'rgba(16, 185, 129, 0.7)'
+                        : 'rgba(245, 158, 11, 0.55)'
+                    }
+                    strokeWidth="2.5"
+                    strokeDasharray="7 7"
+                  />
+                </svg>
+
+                {stage === 'capturing_face' && (
+                  <div className="absolute inset-x-4 inset-y-5 overflow-hidden rounded-2xl">
+                    <div className="animate-scan-sweep h-1 w-full bg-gradient-to-r from-transparent via-emerald-400 to-transparent shadow-[0_0_16px_rgba(16,185,129,0.9)]" />
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
-          {/* Minimal 5-frame progress indicator at bottom (zero clutter) */}
-          <div className="pointer-events-none absolute inset-x-0 bottom-12 z-10 flex flex-col items-center gap-3">
+          {/* Bottom 5-Frame Progress + Subtle Spoken Caption */}
+          <div className="pointer-events-none absolute inset-x-0 bottom-8 z-10 flex flex-col items-center gap-3 px-6">
             <div className="flex items-center gap-2.5" aria-hidden="true">
               {[1, 2, 3, 4, 5].map((idx) => (
                 <span
                   key={idx}
-                  className={`h-2 w-10 rounded-full transition-colors duration-200 ${
+                  className={`h-2.5 w-11 rounded-full transition-colors duration-200 ${
                     capturedCount >= idx ? 'bg-emerald-400' : 'bg-slate-700/80'
                   }`}
                 />
               ))}
             </div>
+            <div className="inline-flex items-center gap-2 rounded-full border border-slate-700/70 bg-slate-950/75 px-4 py-1.5 text-sm font-medium text-slate-200 backdrop-blur-md">
+              <Volume2 className="h-4 w-4 text-amber-400" aria-hidden="true" />
+              <span>{activeVoiceCaption}</span>
+            </div>
           </div>
         </div>
       )}
 
       {/* =====================================================================
-          STAGE 2: GUIDE TO PLACE NATIONAL ID IN SLOT UNDER MONITOR
+          STAGE 2: ALL-VISUAL HAND + NATIONAL ID CARD SLOT ANIMATION
           ===================================================================== */}
       {stage === 'awaiting_card' && (
-        <div className="relative flex h-full w-full flex-col items-center justify-between bg-[#060B18] px-8 py-14 text-center">
+        <div className="relative flex h-full w-full flex-col items-center justify-between bg-[#060B18] px-8 py-10 text-center">
           <div className="flex flex-col items-center">
-            <img
-              src={EMBLEM_URL}
-              alt="دادبان"
-              referrerPolicy="no-referrer"
-              className="h-12 w-12 rounded-xl border border-amber-400/30 object-cover opacity-90"
-            />
-            <h1 className="mt-8 max-w-3xl text-3xl font-extrabold leading-snug text-white sm:text-5xl [text-wrap:balance]">
+            <div
+              className={`inline-flex items-center gap-2 rounded-full border px-5 py-1.5 text-sm font-extrabold ${trafficLight.badgeClass}`}
+            >
+              <span className={`h-3 w-3 rounded-full ${trafficLight.dotClass}`} />
+              <span>{trafficLight.label}</span>
+            </div>
+
+            <h1 className="mt-5 max-w-3xl text-3xl font-extrabold leading-snug text-white sm:text-5xl [text-wrap:balance]">
               لطفاً کارت ملی خود را در محفظه زیر مانیتور قرار دهید
             </h1>
           </div>
 
-          {/* Clear National Card visual + glowing slot */}
-          <div className="relative flex flex-col items-center justify-center">
-            <div className="relative flex h-44 w-72 flex-col justify-between rounded-2xl border-2 border-amber-400/80 bg-gradient-to-br from-slate-900 to-slate-950 p-5 shadow-[0_0_60px_rgba(245,158,11,0.16)] sm:h-48 sm:w-80">
-              <div className="flex items-center justify-between">
-                <CreditCard className="h-8 w-8 text-amber-400" aria-hidden="true" />
-                <div className="h-2.5 w-24 rounded-full bg-slate-700" />
-              </div>
-              <div className="flex items-end justify-between">
-                <div className="space-y-2 text-right">
-                  <div className="h-2.5 w-32 rounded-full bg-slate-700" />
-                  <div className="h-2.5 w-20 rounded-full bg-slate-800" />
-                </div>
-                <div className="flex h-16 w-14 items-center justify-center rounded-lg border border-amber-400/40 bg-slate-800/80">
-                  <UserCheck className="h-7 w-7 text-amber-300/80" aria-hidden="true" />
-                </div>
-              </div>
-            </div>
-          </div>
+          {/* Animated Hand placing National ID into illuminated under-monitor tray */}
+          <HandCardSlotAnimation />
 
-          {/* Unmistakable downward arrows pointing to the physical slot directly under the screen */}
-          <div className="flex flex-col items-center gap-1 pb-2" aria-hidden="true">
-            <ChevronDown className="h-10 w-10 text-amber-400/40 animate-bounce" />
-            <ChevronDown className="h-12 w-12 -mt-5 text-amber-400/75 animate-bounce" />
-            <ChevronDown className="h-14 w-14 -mt-5 text-amber-400 animate-bounce" />
-            <div className="mt-2 h-1.5 w-52 rounded-full bg-gradient-to-r from-transparent via-amber-400 to-transparent shadow-[0_0_18px_rgba(245,158,11,0.9)]" />
+          {/* Voice Guidance Caption */}
+          <div className="inline-flex items-center gap-2.5 rounded-full border border-slate-800 bg-slate-900/85 px-5 py-2 text-sm font-semibold text-amber-200">
+            <Volume2 className="h-4 w-4 text-amber-400" aria-hidden="true" />
+            <span>{activeVoiceCaption}</span>
           </div>
         </div>
       )}
 
       {/* =====================================================================
-          STAGE 3: BIOMETRIC MATCHING IN PROGRESS
+          STAGE 3: BIOMETRIC MATCHING + 4-WAY AUTO-ROTATION REASSURANCE
           ===================================================================== */}
       {stage === 'verifying' && (
         <div className="flex h-full w-full flex-col items-center justify-center bg-[#060B18] px-8 text-center">
-          <div className="flex h-28 w-28 items-center justify-center rounded-full border border-amber-400/30 bg-amber-500/10">
+          <div
+            className={`mb-6 inline-flex items-center gap-2 rounded-full border px-5 py-1.5 text-sm font-extrabold ${trafficLight.badgeClass}`}
+          >
+            <span className={`h-3 w-3 rounded-full ${trafficLight.dotClass}`} />
+            <span>{trafficLight.label}</span>
+          </div>
+
+          <div className="flex h-28 w-28 items-center justify-center rounded-full border-2 border-amber-400/40 bg-amber-500/10">
             <Loader2 className="h-14 w-14 animate-spin text-amber-400" aria-hidden="true" />
           </div>
-          <h1 className="mt-8 text-3xl font-extrabold text-white sm:text-4xl">
-            در حال تطبیق تصویر چهره با مدرک هویتی
+          <h1 className="mt-7 text-3xl font-extrabold text-white sm:text-4xl">
+            در حال تطبیق تصویر چهره با کارت ملی
           </h1>
-          <p className="mt-3 text-lg text-slate-400">لطفاً چند لحظه منتظر بمانید</p>
+          <p className="mt-3 text-lg font-medium text-slate-300">
+            لطفاً کمی صبر کنید · زاویه کارت به‌صورت خودکار اصلاح می‌شود (
+            {toPersianNumbers(normalizedCardDeg)}°)
+          </p>
         </div>
       )}
 
       {/* =====================================================================
-          STAGE 4 (PAGE 2 ONLY): TOUCH-ONLY DESTINATION BRANCH SELECTION
-          Zero keyboard inputs, zero search boxes — pure large touch tiles!
+          STAGE 4 (PAGE 2 ONLY): NUMBERED, COLOR-CODED & VOICE-READABLE BRANCHES
+          Zero scrollbars at 1440x900, valid non-nested <button> DOM, 650ms debounce
           ===================================================================== */}
       {stage === 'select_branch' && variant === 'branch' && (
-        <div className="flex h-full w-full flex-col justify-between bg-[#060B18] px-6 py-8 sm:px-12 sm:py-10">
-          {/* Minimal Header */}
-          <div className="flex items-center justify-between gap-4 border-b border-slate-800/80 pb-5 pl-24">
-            <div className="flex items-center gap-4">
-              <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-emerald-400/40 bg-emerald-500/15">
+        <div className="flex h-full w-full flex-col justify-between bg-[#060B18] px-6 py-5 sm:px-10 sm:py-6">
+          {/* Header with Traffic-Light Green Banner + Prominent Help Button */}
+          <div className="flex items-center justify-between gap-4 border-b border-slate-800/80 pb-4 pl-36">
+            <div className="flex items-center gap-3.5">
+              <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border-2 border-emerald-400/50 bg-emerald-500/20">
                 <CheckCircle2 className="h-7 w-7 text-emerald-400" aria-hidden="true" />
               </div>
               <div>
-                <h1 className="text-2xl font-extrabold text-white sm:text-3xl">
-                  هویت شما تائید شد · مرکز مراجعه خود را لمس کنید
+                <div className="flex items-center gap-2.5">
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/50 bg-emerald-500/15 px-3 py-0.5 text-xs font-extrabold text-emerald-300">
+                    <span className="h-2.5 w-2.5 rounded-full bg-emerald-400" />
+                    <span>سبز · هویت تائید شد</span>
+                  </span>
+                  <span className="text-xs text-slate-400">{branchTitle}</span>
+                </div>
+                <h1 className="mt-1 text-xl font-black text-white sm:text-2xl">
+                  شماره یا رنگ مرکز خود را لمس کنید (یا دکمه صدا را بزنید)
                 </h1>
-                <p className="mt-1 text-sm text-slate-400">{branchTitle}</p>
               </div>
             </div>
 
-            {verifyData?.ticketNumber && (
-              <div className="text-left tabular-nums">
-                <div className="text-xs text-slate-400">شماره نوبت</div>
-                <div className="text-3xl font-black text-amber-400">
-                  {toPersianNumbers(verifyData.ticketNumber)}
+            <div className="flex items-center gap-4">
+              {verifyData?.ticketNumber && (
+                <div className="rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-1.5 text-center tabular-nums">
+                  <div className="text-[11px] text-slate-400">شماره نوبت</div>
+                  <div className="text-2xl font-black text-amber-400">
+                    {toPersianNumbers(verifyData.ticketNumber)}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (!markTouchAccepted()) return;
+                  void triggerGuardHelp('visitor_button');
+                }}
+                className="flex min-h-[54px] items-center gap-2.5 rounded-xl border-2 border-amber-400/75 bg-amber-500 px-5 py-2.5 text-base font-black text-slate-950 shadow-lg transition-transform hover:bg-amber-400 active:scale-[0.97]"
+              >
+                <HandHelping className="h-6 w-6 shrink-0" aria-hidden="true" />
+                <span>نیاز به کمک</span>
+              </button>
+            </div>
           </div>
 
-          {/* Large Touch-Friendly Branch Grid */}
-          <div className="my-6 grid flex-1 grid-cols-1 gap-4 overflow-y-auto sm:grid-cols-2 lg:grid-cols-3">
-            {branches.map((branch) => {
+          {/* 3x2 Color-Coded, Numbered Touch Branch Grid (Fits cleanly without scrolling) */}
+          <div className="my-4 grid flex-1 grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+            {branches.slice(0, 6).map((branch, idx) => {
+              const meta = getBranchVisualMeta(idx);
               const isSaving = submittingBranchId === branch.id;
               return (
-                <button
+                <div
                   key={branch.id}
-                  type="button"
-                  disabled={submittingBranchId !== ''}
-                  onClick={() => handleTouchBranch(branch)}
-                  className="group flex min-h-[140px] flex-col justify-between rounded-2xl border border-slate-800 bg-[#0F172A] p-6 text-right transition-all hover:border-amber-400/70 hover:bg-slate-800/90 active:scale-[0.98] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                  className={`flex min-h-[152px] flex-col justify-between overflow-hidden rounded-2xl border-2 bg-[#0F172A] transition-colors ${meta.borderClass}`}
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-center gap-2.5">
-                      <Building2
-                        className="h-6 w-6 shrink-0 text-amber-400"
-                        aria-hidden="true"
-                      />
-                      <span className="text-xl font-extrabold text-slate-50 group-hover:text-amber-300">
-                        {branch.name}
-                      </span>
-                    </div>
-                    {isSaving && (
-                      <Loader2
-                        className="h-5 w-5 shrink-0 animate-spin text-emerald-400"
-                        aria-hidden="true"
-                      />
-                    )}
-                  </div>
+                  {/* Top Distinct Color Strip */}
+                  <div
+                    className="h-2 w-full"
+                    style={{ backgroundColor: meta.accentHex }}
+                    aria-hidden="true"
+                  />
 
-                  <div className="mt-4 space-y-1.5 text-sm text-slate-300 tabular-nums">
-                    <div className="flex items-center gap-2">
-                      <MapPin className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
-                      <span>
-                        {branch.building} · {branch.floor} · اتاق{' '}
-                        {toPersianNumbers(branch.roomRange)}
+                  {/* Main Touch Area (Selects Branch) */}
+                  <button
+                    type="button"
+                    disabled={submittingBranchId !== ''}
+                    onClick={() => handleTouchBranch(branch, meta)}
+                    className="flex flex-1 flex-col justify-between px-4 pt-3 pb-2 text-right transition-colors hover:bg-slate-800/70 active:scale-[0.99] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-amber-400"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <span
+                          className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-xl text-2xl font-black shadow-md tabular-nums ${meta.badgeBgClass}`}
+                        >
+                          {toPersianNumbers(meta.number)}
+                        </span>
+                        <div>
+                          <div className="flex items-center gap-2">
+                            {renderBranchIcon(meta.iconKey, `h-5 w-5 shrink-0 ${meta.textClass}`)}
+                            <span className="text-lg font-extrabold text-white">
+                              {branch.name}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex items-center gap-2 text-xs font-bold">
+                            <span
+                              className="inline-block h-2.5 w-2.5 rounded-full"
+                              style={{ backgroundColor: meta.accentHex }}
+                              aria-hidden="true"
+                            />
+                            <span className={meta.textClass}>
+                              مرکز {toPersianNumbers(meta.number)} · رنگ {meta.colorName}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {isSaving && (
+                        <Loader2
+                          className="h-6 w-6 shrink-0 animate-spin text-emerald-400"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </div>
+
+                    <div className="mt-2.5 flex items-center justify-between text-xs text-slate-300 tabular-nums">
+                      <span className="inline-flex items-center gap-1.5">
+                        <MapPin className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                        {branch.building} · {branch.floor} · اتاق {toPersianNumbers(branch.roomRange)}
+                      </span>
+                      <span className="font-bold text-emerald-400">
+                        {toPersianNumbers(branch.waitMinutes)} دقیقه
                       </span>
                     </div>
-                    <div className="flex items-center justify-between pt-1 text-xs text-slate-400">
-                      <span>
-                        {branch.defaultHost} ({branch.hostRole})
-                      </span>
-                      <span className="font-semibold text-emerald-400">
-                        انتظار {toPersianNumbers(branch.waitMinutes)} دقیقه
-                      </span>
-                    </div>
+                  </button>
+
+                  {/* Sibling Speaker Button (Reads Branch Name & Color Aloud without selecting) */}
+                  <div className="border-t border-slate-800/80 bg-slate-950/55 px-3 py-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleSpeakBranch(branch, meta)}
+                      aria-label={`پخش صدای ${branch.name}`}
+                      className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-sm font-bold text-slate-100 transition-colors hover:border-amber-400/60 hover:bg-slate-800 active:scale-[0.98]"
+                    >
+                      <Volume2 className="h-4 w-4 text-amber-400" aria-hidden="true" />
+                      <span>شنیدن نام مرکز ({toPersianNumbers(meta.number)})</span>
+                    </button>
                   </div>
-                </button>
+                </div>
               );
             })}
           </div>
 
-          {/* Touch-Only Companion Count Selector (Zero Keyboard Needed) */}
-          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-800/80 pt-5">
-            <div className="flex items-center gap-2.5 text-base font-bold text-slate-200">
-              <Users className="h-5 w-5 text-amber-400" aria-hidden="true" />
+          {/* Touch-Only Large Companion Count Selector (Shaky-hand friendly) */}
+          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-800/80 pt-3.5">
+            <div className="flex items-center gap-2.5 text-base font-extrabold text-slate-100">
+              <Users className="h-6 w-6 text-amber-400" aria-hidden="true" />
               <span>تعداد همراهان شما:</span>
             </div>
 
@@ -841,12 +1235,15 @@ export function AutoKioskScreen({
                   <button
                     key={cnt}
                     type="button"
-                    onClick={() => setCompanionCount(cnt)}
+                    onClick={() => {
+                      if (!markTouchAccepted()) return;
+                      setCompanionCount(cnt);
+                    }}
                     aria-pressed={active}
-                    className={`min-w-[88px] rounded-xl border px-4 py-3 text-base font-bold tabular-nums transition-colors ${
+                    className={`min-h-[52px] min-w-[104px] rounded-xl border-2 px-5 py-2.5 text-base font-black tabular-nums transition-colors ${
                       active
-                        ? 'border-amber-400 bg-amber-500 text-slate-950'
-                        : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-slate-500'
+                        ? 'border-amber-300 bg-amber-400 text-slate-950 shadow-md'
+                        : 'border-slate-700 bg-slate-900 text-slate-100 hover:border-slate-500'
                     }`}
                   >
                     {cnt === 0 ? 'بدون همراه' : `${toPersianNumbers(cnt)} نفر`}
@@ -859,28 +1256,52 @@ export function AutoKioskScreen({
       )}
 
       {/* =====================================================================
-          STAGE 5: GATE OPENED CONFIRMATION + LIVE 60MM TICKET PRINTOUT
+          STAGE 5: GREEN GATE OPENED + COLOR/NUMBERED 60MM RECEIPT PRINTOUT
           ===================================================================== */}
       {stage === 'gate_open' && (
         <div className="flex h-full w-full items-center justify-center bg-[#04120E] px-6 py-8 sm:px-12">
           <div className="flex w-full max-w-5xl flex-col items-center justify-center gap-10 lg:flex-row lg:gap-16">
             <div className="flex flex-col items-center text-center">
-              <div className="flex h-24 w-24 items-center justify-center rounded-full border-2 border-emerald-400/50 bg-emerald-500/15 shadow-[0_0_70px_rgba(16,185,129,0.28)]">
+              <div
+                className={`mb-5 inline-flex items-center gap-2 rounded-full border px-5 py-1.5 text-sm font-extrabold ${trafficLight.badgeClass}`}
+              >
+                <span className={`h-3 w-3 rounded-full ${trafficLight.dotClass}`} />
+                <span>{trafficLight.label}</span>
+              </div>
+
+              <div className="flex h-24 w-24 items-center justify-center rounded-full border-2 border-emerald-400/60 bg-emerald-500/20 shadow-[0_0_70px_rgba(16,185,129,0.3)]">
                 <DoorOpen className="h-12 w-12 text-emerald-400" aria-hidden="true" />
               </div>
 
-              <h1 className="mt-6 text-3xl font-black text-emerald-300 sm:text-5xl">
-                درب گیت باز شد · لطفاً عبور کنید
+              <h1 className="mt-5 text-3xl font-black text-emerald-300 sm:text-5xl">
+                درب باز شد · لطفاً عبور کنید
               </h1>
 
+              <p className="mt-2.5 text-lg font-bold text-emerald-100">
+                برگه نوبت چاپ‌شده را از دستگاه بردارید
+              </p>
+
               {verifyData?.ticketNumber && (
-                <div className="mt-5 text-4xl font-black tracking-wide text-white tabular-nums sm:text-5xl">
+                <div className="mt-4 text-4xl font-black tracking-wide text-white tabular-nums sm:text-5xl">
                   نوبت شما : {toPersianNumbers(verifyData.ticketNumber)}
                 </div>
               )}
 
               {selectedRecord?.departmentName && (
-                <div className="mt-6 max-w-xl rounded-2xl border border-emerald-500/30 bg-slate-950/60 px-7 py-4">
+                <div className="mt-5 max-w-xl rounded-2xl border-2 border-emerald-400/40 bg-slate-950/70 px-7 py-4">
+                  {selectedVisualMeta && (
+                    <div className="mb-2 flex items-center justify-center gap-2.5">
+                      <span
+                        className={`inline-flex h-8 w-8 items-center justify-center rounded-lg text-lg font-black ${selectedVisualMeta.badgeBgClass}`}
+                      >
+                        {toPersianNumbers(selectedVisualMeta.number)}
+                      </span>
+                      <span className={`text-base font-extrabold ${selectedVisualMeta.textClass}`}>
+                        مرکز شماره {toPersianNumbers(selectedVisualMeta.number)} · رنگ{' '}
+                        {selectedVisualMeta.colorName}
+                      </span>
+                    </div>
+                  )}
                   <div className="text-xl font-extrabold text-amber-300">
                     {selectedRecord.departmentName}
                   </div>
@@ -922,19 +1343,70 @@ export function AutoKioskScreen({
       )}
 
       {/* =====================================================================
-          REJECTED / RETRY SCREEN (AUTO-RESETS FOR NEXT ATTEMPT)
+          RED STAGE: REJECTED / RETRY SCREEN (TRACKS 2 CONSECUTIVE FAILURES)
           ===================================================================== */}
       {stage === 'rejected' && (
         <div className="flex h-full w-full flex-col items-center justify-center bg-[#14060A] px-8 text-center">
-          <div className="flex h-28 w-28 items-center justify-center rounded-full border-2 border-red-400/50 bg-red-500/15">
+          <div
+            className={`mb-6 inline-flex items-center gap-2 rounded-full border px-5 py-1.5 text-sm font-extrabold ${trafficLight.badgeClass}`}
+          >
+            <span className={`h-3 w-3 rounded-full ${trafficLight.dotClass}`} />
+            <span>{trafficLight.label}</span>
+          </div>
+
+          <div className="flex h-28 w-28 items-center justify-center rounded-full border-2 border-red-400/60 bg-red-500/15">
             <XCircle className="h-14 w-14 text-red-400" aria-hidden="true" />
           </div>
-          <h1 className="mt-8 text-3xl font-black text-red-300 sm:text-4xl">
+          <h1 className="mt-7 text-3xl font-black text-red-300 sm:text-4xl">
             {rejectReason || 'احراز هویت تائید نشد'}
           </h1>
-          <p className="mt-4 text-xl text-slate-300">
-            لطفاً مجدداً مقابل دوربین قرار بگیرید
+          <p className="mt-3 text-xl font-bold text-slate-200">
+            لطفاً مجدداً مقابل دوربین قرار بگیرید یا دکمه «نیاز به کمک» را بزنید
           </p>
+        </div>
+      )}
+
+      {/* =====================================================================
+          GUARD / ASSISTANT HELP DISPATCHED OVERLAY (MANUAL OR AUTO-SIGNALR)
+          ===================================================================== */}
+      {guardHelpModal && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="درخواست کمک و حضور راهنما"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 p-6 backdrop-blur-md"
+        >
+          <div className="w-full max-w-xl rounded-3xl border-2 border-amber-400/70 bg-[#0F172A] p-8 text-center shadow-2xl">
+            <div className="mx-auto flex h-24 w-24 items-center justify-center rounded-full border-2 border-amber-400/60 bg-amber-500/20">
+              <ShieldAlert className="h-12 w-12 text-amber-300" aria-hidden="true" />
+            </div>
+
+            <h2 className="mt-6 text-3xl font-black text-white">
+              راهنما و نگهبان در حال آمدن است
+            </h2>
+            <p className="mt-3 text-xl font-bold text-amber-200">
+              لطفاً همین جا منتظر بمانید تا همکار ما شما را راهنمایی کند
+            </p>
+            <p className="mt-2 text-sm text-slate-400">
+              {guardHelpModal.reason === 'consecutive_failures'
+                ? 'به دلیل دو بار خطای پیاپی، پیام کمک به‌صورت خودکار به باجه نگهبانی ارسال شد.'
+                : guardHelpModal.reason === 'timeout'
+                  ? 'به دلیل مکث طولانی، درخواست راهنما به‌صورت خودکار به نگهبانی ارسال شد.'
+                  : 'درخواست شما از طریق سیستم مرکزی به نگهبان و اپراتور باجه ارسال شد.'}
+            </p>
+
+            <button
+              type="button"
+              onClick={() => {
+                setGuardHelpModal(null);
+                setConsecutiveFailures(0);
+                restartCycle();
+              }}
+              className="mt-8 min-h-[60px] w-full rounded-2xl bg-emerald-500 px-6 py-4 text-xl font-black text-slate-950 transition-colors hover:bg-emerald-400"
+            >
+              متوجه شدم · شروع مجدد
+            </button>
+          </div>
         </div>
       )}
 

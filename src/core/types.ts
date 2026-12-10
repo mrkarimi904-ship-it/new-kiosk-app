@@ -243,6 +243,16 @@ export interface VerificationResult {
   queueRecord?: KioskQueueRecord;
 }
 
+export interface BranchVisualMeta {
+  number: number;
+  colorName: string;
+  accentHex: string;
+  badgeBgClass: string;
+  borderClass: string;
+  textClass: string;
+  iconKey: 'scale' | 'file' | 'gavel' | 'clipboard' | 'shield' | 'heart';
+}
+
 export interface ReceiptRecord {
   ticketNumber: string;
   entryId?: number;
@@ -259,6 +269,9 @@ export interface ReceiptRecord {
   visitorName?: string;
   visitPurpose?: string;
   companionsCount?: number;
+  branchVisualNumber?: number;
+  branchColorName?: string;
+  branchColorHex?: string;
 }
 
 export interface LogEntry {

@@ -93,14 +93,31 @@ export function ThermalReceipt({
                 className="my-3 border-t border-dashed border-slate-400"
               />
               <div className="space-y-1.5 text-right text-[11px] text-slate-800">
+                {(receipt.branchVisualNumber !== undefined || receipt.branchColorName) && (
+                  <div className="mb-1.5 flex items-center justify-between rounded-md border border-slate-400 bg-white px-2.5 py-1.5">
+                    <span className="text-sm font-black text-slate-950 tabular-nums">
+                      مرکز شماره {toPersianNumbers(receipt.branchVisualNumber ?? 1)}
+                    </span>
+                    {receipt.branchColorName && (
+                      <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-slate-900">
+                        <span
+                          className="inline-block h-3 w-3 rounded-full border border-slate-700"
+                          style={{ backgroundColor: receipt.branchColorHex || '#38BDF8' }}
+                          aria-hidden="true"
+                        />
+                        <span>رنگ {receipt.branchColorName}</span>
+                      </span>
+                    )}
+                  </div>
+                )}
                 {receipt.departmentName && (
                   <div>
                     <span className="font-bold">مرکز مراجعه: </span>
-                    <span>{receipt.departmentName}</span>
+                    <span className="font-bold text-slate-950">{receipt.departmentName}</span>
                   </div>
                 )}
                 {receipt.departmentLocation && (
-                  <div className="text-[10px] text-slate-600 tabular-nums">
+                  <div className="text-[10px] text-slate-700 tabular-nums">
                     {receipt.departmentLocation}
                   </div>
                 )}

@@ -730,6 +730,50 @@ export async function postKioskHealth(
 }
 
 /**
+ * Sends a Kiosk Guard / Assistant alert (invoked manually via "نیاز به کمک" button
+ * or automatically after 2 consecutive biometric failures / prolonged stall).
+ */
+export async function sendGuardHelpAlert(
+  config: GateConfig,
+  params: {
+    reason: 'visitor_button' | 'consecutive_failures' | 'timeout';
+    stage: string;
+    consecutiveFailures: number;
+  }
+): Promise<{ url: string; ok: boolean; sentAt: string }> {
+  const signalUrl = (config.signalServer || 'http://192.168.18.37/message').trim();
+  const sentAt = new Date().toISOString();
+
+  if (config.executionMode === 'simulation') {
+    return { url: signalUrl, ok: true, sentAt };
+  }
+
+  // Also report via /api/Kiosk/Health with HelpNeeded status so the booth dashboard sees it immediately
+  const healthUrl = buildKioskHealthUrl(config);
+  const res = await proxyJsonRequest<{ ok?: boolean }>({
+    url: healthUrl,
+    method: 'POST',
+    body: {
+      DeviceId: `DADBAN-GATE-${config.gateNumber}`,
+      Timestamp: sentAt,
+      CpuUsage: 0,
+      MemoryUsage: 0,
+      DiskTotalMB: 0,
+      DiskFreeMB: 0,
+      DiskUsagePercent: 0,
+      UptimeSeconds: 0,
+      Status: `HELP_NEEDED:${params.reason}:stage=${params.stage}:failures=${params.consecutiveFailures}`,
+    },
+  });
+
+  return {
+    url: signalUrl,
+    ok: res.ok,
+    sentAt,
+  };
+}
+
+/**
  * OpenGate supporting:
  * - openGateLocal = true -> GET gateRelayAddress
  * - openGateLocal = false && kiosk_v2 -> POST /api/Kiosk/OpenGate?gateNumber={gateNumber}

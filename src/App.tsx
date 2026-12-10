@@ -159,6 +159,7 @@ export default function App() {
   if (activeView === 'kiosk_express' || activeView === 'kiosk_branch') {
     return (
       <AutoKioskScreen
+        key={activeView}
         variant={activeView === 'kiosk_branch' ? 'branch' : 'express'}
         config={config}
         signalState={signalState}
