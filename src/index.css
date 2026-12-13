@@ -6,9 +6,25 @@
 }
 
 @layer base {
-  html {
+  html,
+  body {
     font-family: var(--font-sans);
     color-scheme: dark;
+    overscroll-behavior: none;
+    touch-action: manipulation;
+  }
+
+  html.kiosk-locked,
+  html.kiosk-fullscreen {
+    overflow: hidden;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  html.kiosk-locked img,
+  html.kiosk-fullscreen img {
+    -webkit-user-drag: none;
+    user-drag: none;
   }
 
   .tabular-nums {

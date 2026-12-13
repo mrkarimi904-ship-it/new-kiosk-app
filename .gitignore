@@ -1,8 +1,11 @@
 node_modules/
 build/
-dist/
 coverage/
 .DS_Store
 *.log
 .env*
 !.env.example
+windows/bin/
+windows/logs/
+windows/kiosk-profile/
+windows/kiosk-service.config.json

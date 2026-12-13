@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<configuration>
+  <appSettings>
+    <add key="kioskApiBase" value="http://192.168.2.250:8080"/>
+    <add key="serverPath" value="http://192.168.2.250:8080/ImageUpload/upload"/>
+    <add key="signalServer" value="http://192.168.2.250:8080/message"/>
+    <add key="gateNumber" value="1"/>
+    <add key="serverRelayAddress" value="http://192.168.2.250:8080/Device/OpenGate?gateNumber="/>
+    <add key="face_center_threshold" value="50"/>
+    <add key="face_camera_index" value="0"/>
+    <add key="madrak_camera_index" value="1"/>
+    <add key="openGateLocal" value="false"/>
+    <add key="gateRelayAddress" value="http://172.16.2.15/?Command(DriveRelay1,5000)"/>
+    <add key="branchName" value="دادسرای انقلاب اسلامی تهران"/>
+    <add key="faceCameraRotation" value="90"/>
+    <add key="madrakCameraRotationCart" value="-90"/>
+    <add key="madrakCameraRotationDocs" value="-180"/>
+    <add key="printerName" value="POS80"/>
+  </appSettings>
+</configuration>

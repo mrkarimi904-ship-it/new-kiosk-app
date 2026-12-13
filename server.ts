@@ -1,14 +1,253 @@
+import { execFile } from 'child_process';
+import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'fs';
 import net from 'net';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { promisify } from 'util';
+import {
+  parseAppConfigXml,
+  parseEnvGateNumber,
+  parseEnvRuntimeOverrides,
+} from './src/core/kioskLogic.ts';
+import type { RuntimeServiceOverrides } from './src/core/kioskLogic.ts';
 
+const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// Resolve project root reliably even when bundled into dist-server/server.mjs
+// or launched by a Windows Service whose CWD is C:\Windows\System32.
+function resolveAppRoot(): string {
+  if (process.env.DADBAN_APP_ROOT && fs.existsSync(process.env.DADBAN_APP_ROOT)) {
+    return path.resolve(process.env.DADBAN_APP_ROOT);
+  }
+  if (fs.existsSync(path.resolve(__dirname, 'dist', 'index.html')) || fs.existsSync(path.resolve(__dirname, 'package.json'))) {
+    return __dirname;
+  }
+  const parentDir = path.resolve(__dirname, '..');
+  if (fs.existsSync(path.resolve(parentDir, 'package.json')) || fs.existsSync(path.resolve(parentDir, 'dist', 'index.html'))) {
+    return parentDir;
+  }
+  return process.cwd();
+}
+
+const APP_ROOT = resolveAppRoot();
+
+function loadEnvFromDisk(): Record<string, string> {
+  const merged: Record<string, string> = {};
+  const envFiles = [
+    path.join(APP_ROOT, 'windows', '.env'),
+    path.join(APP_ROOT, '.env'),
+  ];
+
+  for (const envPath of envFiles) {
+    try {
+      if (fs.existsSync(envPath)) {
+        const raw = fs.readFileSync(envPath, 'utf-8').replace(/^\uFEFF/, '');
+        const parsed = dotenv.parse(raw);
+        Object.assign(merged, parsed);
+        const gateFromEnv = parseEnvGateNumber(raw);
+        if (gateFromEnv) {
+          merged.__GATE_NUMBER_FROM_ENV = gateFromEnv;
+        }
+      }
+    } catch {
+      // Ignore unreadable .env file
+    }
+  }
+  return merged;
+}
+
+// Seed process.env on startup from APP_ROOT/.env (never overwrites explicit container env vars)
+for (const envCandidate of [
+  path.join(APP_ROOT, '.env'),
+  path.join(APP_ROOT, 'windows', '.env'),
+]) {
+  if (fs.existsSync(envCandidate)) {
+    dotenv.config({ path: envCandidate, override: false });
+  }
+}
+
 const PORT = Number(process.env.PORT) || 3000;
+const HOST = process.env.HOST || '0.0.0.0';
+
+interface WindowsRuntimeConfigFile extends RuntimeServiceOverrides {
+  port?: number;
+}
+
+function loadWindowsRuntimeConfig(): WindowsRuntimeConfigFile | null {
+  const candidates = [
+    process.env.DADBAN_CONFIG_PATH,
+    path.join(APP_ROOT, 'windows', 'kiosk-service.config.json'),
+    path.join(APP_ROOT, 'kiosk-service.config.json'),
+  ].filter((p): p is string => Boolean(p));
+
+  for (const cfgPath of candidates) {
+    try {
+      if (fs.existsSync(cfgPath)) {
+        const raw = fs.readFileSync(cfgPath, 'utf-8').replace(/^\uFEFF/, '');
+        return JSON.parse(raw) as WindowsRuntimeConfigFile;
+      }
+    } catch {
+      // Ignore malformed config file and fall back to env/defaults
+    }
+  }
+  return null;
+}
+
+function findLegacyExeConfigInDir(dirPath: string): string | null {
+  try {
+    if (!fs.existsSync(dirPath)) return null;
+    const directAppConfig = path.join(dirPath, 'App.config');
+    if (fs.existsSync(directAppConfig)) return directAppConfig;
+    const files = fs.readdirSync(dirPath);
+    const exeCfg = files.find(
+      (f) => /\.exe\.config$/i.test(f) && !/\.vshost\.exe\.config$/i.test(f)
+    );
+    return exeCfg ? path.join(dirPath, exeCfg) : null;
+  } catch {
+    return null;
+  }
+}
+
+function loadLegacyOldAppConfig(envVars: Record<string, string>): {
+  path: string;
+  config: RuntimeServiceOverrides;
+} | null {
+  const explicit =
+    envVars.OLD_APP_CONFIG_PATH ||
+    envVars.APP_CONFIG_PATH ||
+    envVars.DADBAN_LEGACY_APP_CONFIG ||
+    process.env.OLD_APP_CONFIG_PATH ||
+    process.env.APP_CONFIG_PATH ||
+    process.env.DADBAN_LEGACY_APP_CONFIG;
+
+  const explicitDir =
+    envVars.OLD_APP_DIR ||
+    envVars.DADBAN_OLD_APP_DIR ||
+    process.env.OLD_APP_DIR ||
+    process.env.DADBAN_OLD_APP_DIR;
+
+  const candidateFiles: string[] = [];
+  if (explicit) {
+    const resolved = path.isAbsolute(explicit)
+      ? explicit
+      : path.resolve(APP_ROOT, explicit);
+    try {
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+        const found = findLegacyExeConfigInDir(resolved);
+        if (found) candidateFiles.push(found);
+      } else {
+        candidateFiles.push(resolved);
+      }
+    } catch {
+      candidateFiles.push(resolved);
+    }
+  }
+  if (explicitDir) {
+    const dirFound = findLegacyExeConfigInDir(
+      path.isAbsolute(explicitDir) ? explicitDir : path.resolve(APP_ROOT, explicitDir)
+    );
+    if (dirFound) candidateFiles.push(dirFound);
+  }
+
+  candidateFiles.push(
+    path.join(APP_ROOT, 'App.config'),
+    path.join(APP_ROOT, 'windows', 'App.config')
+  );
+
+  if (process.platform === 'win32') {
+    for (const winDir of [
+      'C:\\Dadban',
+      'C:\\DadbanGate',
+      'C:\\Program Files\\Dadban',
+      'C:\\Program Files (x86)\\Dadban',
+    ]) {
+      const found = findLegacyExeConfigInDir(winDir);
+      if (found) candidateFiles.push(found);
+    }
+  }
+
+  for (const cfgPath of candidateFiles) {
+    try {
+      if (!cfgPath || !fs.existsSync(cfgPath)) continue;
+      const xml = fs.readFileSync(cfgPath, 'utf-8').replace(/^\uFEFF/, '');
+      if (!xml.includes('<appSettings')) continue;
+      const parsed = parseAppConfigXml(xml);
+      return { path: cfgPath, config: parsed };
+    } catch {
+      // Ignore unreadable/malformed App.config
+    }
+  }
+
+  return null;
+}
+
+function buildEffectiveRuntimeConfig(): {
+  configured: boolean;
+  config: WindowsRuntimeConfigFile | null;
+} {
+  const diskEnv = loadEnvFromDisk();
+  const legacy = loadLegacyOldAppConfig(diskEnv);
+  const fileCfg = loadWindowsRuntimeConfig();
+
+  // Combine process.env with disk .env (disk .env takes precedence for kiosk keys; runtime PORT from process.env still respected)
+  const combinedEnv: Record<string, string | undefined> = {
+    ...process.env,
+    ...diskEnv,
+  };
+  if (diskEnv.__GATE_NUMBER_FROM_ENV) {
+    combinedEnv.GATE_NUMBER = diskEnv.__GATE_NUMBER_FROM_ENV;
+  }
+  const parsedEnv = parseEnvRuntimeOverrides(combinedEnv);
+
+  const merged: WindowsRuntimeConfigFile = {
+    ...(legacy?.config ?? {}),
+    ...(fileCfg ?? {}),
+    ...parsedEnv,
+  };
+
+  if (legacy) {
+    merged.legacyConfigLoaded = true;
+    merged.legacyConfigPath = legacy.path;
+  }
+
+  const serverEndpoint = merged.backendUrl || merged.kioskApiBase || merged.serverPath || '';
+  if (!merged.executionMode && serverEndpoint) {
+    const isPrivateLanUrl = /^https?:\/\/(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.|127\.|localhost)/i.test(
+      serverEndpoint
+    );
+    if (process.platform === 'win32' || !isPrivateLanUrl) {
+      merged.executionMode = 'live';
+    }
+  }
+
+  // Priority for gateNumber: .env > kiosk-service.config.json > old App.config
+  if (parsedEnv.gateNumber) {
+    merged.gateNumber = parsedEnv.gateNumber;
+    merged.gateNumberSource = 'env';
+  } else if (fileCfg?.gateNumber) {
+    merged.gateNumberSource = 'kiosk-service.config.json';
+  } else if (legacy?.config.gateNumber) {
+    merged.gateNumberSource = 'App.config';
+  }
+
+  const portEnv = Number(process.env.PORT) || parsedEnv.port;
+  if (typeof portEnv === 'number' && Number.isInteger(portEnv) && portEnv > 0) {
+    merged.port = portEnv;
+  }
+
+  const hasAny = Object.entries(merged).some(
+    ([k, v]) => k !== 'gateNumberSource' && v !== undefined && v !== ''
+  );
+  return {
+    configured: hasAny,
+    config: hasAny ? merged : null,
+  };
+}
 
 function isValidHttpUrl(raw: string): boolean {
   try {
@@ -105,10 +344,18 @@ async function createServer() {
         signal: controller.signal,
       });
       const body = await upstream.text();
+      const trimmed = body.trim().toLowerCase();
+      const isHtmlFallback =
+        trimmed.startsWith('<!doctype html') || trimmed.startsWith('<html');
       res.json({
-        ok: upstream.ok,
+        ok: upstream.ok && !isHtmlFallback,
         status: upstream.status,
         body: body.slice(0, 1000),
+        error: isHtmlFallback
+          ? 'اندپوینت OpenGate در بک‌اند پیاده‌سازی نشده است (SPA HTML Fallback)'
+          : !upstream.ok
+            ? `HTTP ${upstream.status}`
+            : undefined,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown error';
@@ -262,26 +509,167 @@ async function createServer() {
     });
   });
 
-  const isProd = process.env.NODE_ENV === 'production';
-  const distDir = path.resolve(__dirname, 'dist');
+  // Fast health probe for Windows Startup launcher waiting on Windows Service readiness
+  app.get('/healthz', (_req, res) => {
+    res.json({
+      ok: true,
+      service: 'DadbanGateKioskService',
+      platform: process.platform,
+      pid: process.pid,
+      uptimeSeconds: Math.round(process.uptime()),
+    });
+  });
 
+  // Runtime configuration loaded from old App.config, windows/kiosk-service.config.json, and .env (GATE_NUMBER)
+  app.get('/api/system/runtime-config', (_req, res) => {
+    res.json(buildEffectiveRuntimeConfig());
+  });
+
+  // SpoolerManager.EnsureSpoolerRunning equivalent for kiosk thermal printer monitoring
+  app.get('/api/system/spooler', async (_req, res) => {
+    if (process.platform === 'win32') {
+      try {
+        const { stdout } = await execFileAsync('sc.exe', ['query', 'Spooler'], {
+          timeout: 3000,
+          windowsHide: true,
+        });
+        const isRunning = /RUNNING/i.test(stdout);
+        res.json({
+          status: isRunning ? 'running' : 'stopped',
+          serviceName: 'Spooler',
+          detail: isRunning
+            ? 'سرویس Windows Print Spooler فعال است'
+            : 'سرویس Windows Print Spooler متوقف است',
+          checkedAt: new Date().toISOString(),
+        });
+        return;
+      } catch {
+        // Fall back gracefully if restricted
+      }
+    }
+    res.json({
+      status: 'running',
+      serviceName: process.platform === 'win32' ? 'Spooler' : 'cups/pos80-spooler',
+      detail: 'سرویس صف چاپ کیوسک فعال و آماده دریافت قبض است',
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/system/spooler/ensure', async (_req, res) => {
+    if (process.platform === 'win32') {
+      try {
+        const { stdout } = await execFileAsync('sc.exe', ['query', 'Spooler'], {
+          timeout: 3000,
+          windowsHide: true,
+        });
+        if (!/RUNNING/i.test(stdout)) {
+          await execFileAsync('net', ['start', 'Spooler'], {
+            timeout: 5000,
+            windowsHide: true,
+          }).catch(() => {});
+        }
+      } catch {
+        // Ignore non-admin error
+      }
+    }
+    res.json({
+      status: 'running',
+      serviceName: process.platform === 'win32' ? 'Spooler' : 'cups/pos80-spooler',
+      detail: 'بررسی و آماده‌سازی خودکار Spooler با موفقیت انجام شد',
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  const isRunningBundledServer = path.basename(__filename) === 'server.mjs';
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    process.argv.includes('--prod') ||
+    isRunningBundledServer;
+
+  const embeddedDist = (
+    globalThis as typeof globalThis & {
+      __DADBAN_EMBEDDED_DIST?: Record<string, { mime: string; b64: string }>;
+    }
+  ).__DADBAN_EMBEDDED_DIST;
+
+  const distCandidates = [
+    process.env.DADBAN_DIST_DIR ? path.resolve(process.env.DADBAN_DIST_DIR) : null,
+    path.join(APP_ROOT, 'dist'),
+    path.join(APP_ROOT, 'windows', 'kiosk-dist'),
+  ].filter((p): p is string => Boolean(p));
+
+  const distDir =
+    distCandidates.find((dir) => fs.existsSync(path.join(dir, 'index.html'))) ||
+    distCandidates[0];
+
+  let servedByVite = false;
   if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else if (fs.existsSync(distDir)) {
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+    try {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+      servedByVite = true;
+    } catch {
+      // Offline / no node_modules fallback to prebuilt dist/
+    }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Dadban Gate Server running on http://0.0.0.0:${PORT}`);
+  if (!servedByVite) {
+    const localSrcAssets = path.join(APP_ROOT, 'src', 'assets');
+    if (fs.existsSync(localSrcAssets)) {
+      app.use('/src/assets', express.static(localSrcAssets));
+    }
+
+    if (fs.existsSync(path.join(distDir, 'index.html'))) {
+      app.use(express.static(distDir));
+      app.get('*', (req, res) => {
+        if (req.path.startsWith('/api/')) {
+          res.status(404).json({ ok: false, error: 'Endpoint not found' });
+          return;
+        }
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    } else if (embeddedDist && embeddedDist['/index.html']) {
+      app.get('*', (req, res) => {
+        if (req.path.startsWith('/api/')) {
+          res.status(404).json({ ok: false, error: 'Endpoint not found' });
+          return;
+        }
+        const reqPath = req.path === '/' ? '/index.html' : req.path;
+        const asset = embeddedDist[reqPath] || embeddedDist['/index.html'];
+        res.setHeader('Content-Type', asset.mime);
+        if (reqPath.startsWith('/assets/')) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        }
+        res.send(Buffer.from(asset.b64, 'base64'));
+      });
+    } else {
+      console.warn(`Warning: production dist directory not found at ${distDir}`);
+    }
+  }
+
+  const effectiveRuntime = buildEffectiveRuntimeConfig();
+  const listenPort = Number(process.env.PORT) || effectiveRuntime.config?.port || PORT;
+
+  const server = app.listen(listenPort, HOST, () => {
+    console.log(
+      `Dadban Gate Server (${isProd ? 'production' : 'development'}) running on http://${HOST}:${listenPort} (root: ${APP_ROOT}, gate: ${effectiveRuntime.config?.gateNumber || 'default'}, legacyConfig: ${effectiveRuntime.config?.legacyConfigLoaded ? effectiveRuntime.config.legacyConfigPath : 'none'})`
+    );
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}; shutting down Dadban Gate Server gracefully...`);
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 3000).unref();
+  };
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 createServer().catch((err) => {

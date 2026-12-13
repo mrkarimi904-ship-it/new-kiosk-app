@@ -1,24 +1,25 @@
-import { useCallback, useEffect, useState } from 'react';
-import { AdvancedSettingsView } from './components/AdvancedSettingsView';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AutoKioskScreen } from './components/AutoKioskScreen';
-import { DiagnosticsView } from './components/DiagnosticsView';
-import { KioskView } from './components/KioskView';
-import { SetupWizardView } from './components/SetupWizardView';
-import { TopNav } from './components/TopNav';
 import {
   DEFAULT_CONFIG,
-  getTimeNow,
+  mergeWindowsRuntimeOverrides,
+  parseKioskLaunchOptions,
   parseViewFromHash,
   viewToHash,
 } from './core/kioskLogic';
+import type { RuntimeServiceOverrides } from './core/kioskLogic';
 import type {
   ActiveView,
   EndpointTrace,
   GateConfig,
-  LogEntry,
   SignalConnectionState,
 } from './core/types';
-import { probeEndpoint } from './services/gateApi';
+import { ensureSpoolerRunning, probeEndpoint } from './services/gateApi';
+import {
+  isCurrentlyFullscreen,
+  setupKioskDisplayRuntime,
+  toggleKioskFullscreen,
+} from './utils/kioskDisplay';
 
 const CONFIG_STORAGE_KEY = 'dadban_gate_config_v1';
 
@@ -34,12 +35,21 @@ function loadSavedConfig(): GateConfig {
 }
 
 export default function App() {
-  const [activeView, setActiveView] = useState<ActiveView>(() =>
-    parseViewFromHash(window.location.hash)
+  const launchOpts = useMemo(
+    () => parseKioskLaunchOptions(window.location.search),
+    []
   );
-  const [config, setConfig] = useState<GateConfig>(() => loadSavedConfig());
+
+  const [activeView, setActiveView] = useState<ActiveView>(() =>
+    launchOpts.entryMode ?? parseViewFromHash(window.location.hash)
+  );
+  const [config, setConfig] = useState<GateConfig>(() => {
+    const viteEnvGate = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_GATE_NUMBER?.trim();
+    const envBase = viteEnvGate ? { ...loadSavedConfig(), gateNumber: viteEnvGate } : loadSavedConfig();
+    return mergeWindowsRuntimeOverrides(envBase, null, launchOpts);
+  });
   const [signalState, setSignalState] = useState<SignalConnectionState>('connected');
-  const [resetSignal, setResetSignal] = useState<number>(0);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(() => isCurrentlyFullscreen());
 
   const navigateTo = useCallback((view: ActiveView) => {
     setActiveView(view);
@@ -57,44 +67,42 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  const [logs, setLogs] = useState<LogEntry[]>(() => [
-    {
-      id: 'init-1',
-      timestamp: getTimeNow(),
-      level: 'INFO',
-      message: `سامانه گیت دادبان آماده به کار است (شعبه: ${DEFAULT_CONFIG.branchName} · گیت ${DEFAULT_CONFIG.gateNumber}).`,
-    },
-    {
-      id: 'init-2',
-      timestamp: getTimeNow(),
-      level: 'INFO',
-      message: `RegisterGateInfo و HealthReport برای هاب ${DEFAULT_CONFIG.signalServer} پیکربندی شد.`,
-    },
-  ]);
+  // Setup Windows kiosk display hardening (Wake Lock, Fullscreen auto-entry & shortcut guard)
+  useEffect(() => {
+    return setupKioskDisplayRuntime({
+      kioskMode: launchOpts.kioskMode,
+      autoFullscreenOnGesture: launchOpts.fullscreenRequested,
+      onFullscreenChange: setIsFullscreen,
+    });
+  }, [launchOpts.kioskMode, launchOpts.fullscreenRequested]);
 
-  const [traces, setTraces] = useState<EndpointTrace[]>([]);
+  // Apply optional Windows Service runtime config (windows/kiosk-service.config.json)
+  useEffect(() => {
+    let active = true;
+    fetch('/api/system/runtime-config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((payload: { configured?: boolean; config?: RuntimeServiceOverrides | null } | null) => {
+        if (!active || !payload?.configured || !payload.config) return;
+        const serviceCfg = payload.config;
+        setConfig((prev) => mergeWindowsRuntimeOverrides(prev, serviceCfg, launchOpts));
+        if (!launchOpts.entryMode && !window.location.hash && serviceCfg.entryMode) {
+          setActiveView(serviceCfg.entryMode === 'branch' ? 'kiosk_branch' : 'kiosk_express');
+        }
+      })
+      .catch(() => {
+        // Silent no-op when static or unconfigured
+      });
+    return () => {
+      active = false;
+    };
+  }, [launchOpts]);
 
-  const addLog = useCallback((level: 'INFO' | 'WARN' | 'ERROR', message: string) => {
-    setLogs((prev) => [
-      {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        timestamp: getTimeNow(),
-        level,
-        message,
-      },
-      ...prev.slice(0, 149),
-    ]);
+  const addLog = useCallback((_level: 'INFO' | 'WARN' | 'ERROR', _message: string) => {
+    // Operational kiosk mode: diagnostics log panel removed from UI
   }, []);
 
-  const addTrace = useCallback((trace: Omit<EndpointTrace, 'id' | 'timestamp'>) => {
-    setTraces((prev) => [
-      {
-        ...trace,
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        timestamp: getTimeNow(),
-      },
-      ...prev.slice(0, 49),
-    ]);
+  const addTrace = useCallback((_trace: Omit<EndpointTrace, 'id' | 'timestamp'>) => {
+    // Operational kiosk mode: network trace table removed from UI
   }, []);
 
   // Persist config locally (mirrors App.config local persistence)
@@ -123,110 +131,48 @@ export default function App() {
     }).then((res) => {
       if (cancelled) return;
       setSignalState(res.ok ? 'connected' : 'disconnected');
-      addLog(
-        res.ok ? 'INFO' : 'WARN',
-        res.ok
-          ? `اتصال به هاب SignalR برقرار شد (${config.signalServer})`
-          : `عدم دسترسی به هاب SignalR (${config.signalServer}) — شبکه محلی را بررسی کنید.`
-      );
     });
 
     return () => {
       cancelled = true;
     };
-  }, [config.executionMode, config.signalServer, addLog]);
+  }, [config.executionMode, config.signalServer]);
+
+  // Mirrors Program.cs startup SpoolerManager.EnsureSpoolerRunning() + periodic watch
+  useEffect(() => {
+    let active = true;
+    const run = async () => {
+      await ensureSpoolerRunning(config, { attemptRecovery: true });
+      if (!active) return;
+    };
+    void run();
+    const id = window.setInterval(run, 60000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [config]);
 
   const handleUpdateConfig = useCallback((partial: Partial<GateConfig>) => {
     setConfig((prev) => ({ ...prev, ...partial }));
   }, []);
 
-  const handleResetDefaults = useCallback(() => {
-    setConfig(DEFAULT_CONFIG);
-    try {
-      window.localStorage.removeItem(CONFIG_STORAGE_KEY);
-    } catch {
-      // Ignore
-    }
-    addLog('INFO', 'تنظیمات App.config به حالت پیش‌فرض کارخانه بازنشانی شد.');
-  }, [addLog]);
-
-  const handleResetCycle = useCallback(() => {
-    navigateTo('kiosk_express');
-    setResetSignal((n) => n + 1);
-  }, [navigateTo]);
-
-  // Dedicated full-screen automatic kiosk pages (Zero TopNav, zero extra UI, zero scrollbars)
-  if (activeView === 'kiosk_express' || activeView === 'kiosk_branch') {
-    return (
-      <AutoKioskScreen
-        key={activeView}
-        variant={activeView === 'kiosk_branch' ? 'branch' : 'express'}
-        config={config}
-        signalState={signalState}
-        onNavigate={navigateTo}
-        onLog={addLog}
-        onTrace={addTrace}
-      />
-    );
-  }
+  const handleToggleFullscreen = useCallback(() => {
+    void toggleKioskFullscreen().then((next) => setIsFullscreen(next));
+  }, []);
 
   return (
-    <div className="min-h-screen bg-[#0B1120] text-slate-100">
-      <TopNav
-        activeView={activeView}
-        signalState={signalState}
-        onSelectView={navigateTo}
-        onResetCycle={handleResetCycle}
-      />
-
-      <main>
-        {activeView === 'kiosk' && (
-          <KioskView
-            config={config}
-            signalState={signalState}
-            resetSignal={resetSignal}
-            onUpdateConfig={handleUpdateConfig}
-            onLog={addLog}
-            onTrace={addTrace}
-          />
-        )}
-
-        {activeView === 'setup' && (
-          <SetupWizardView
-            config={config}
-            onSaveAndStart={(nextCfg) => {
-              setConfig(nextCfg);
-              navigateTo('kiosk_express');
-              setResetSignal((n) => n + 1);
-            }}
-            onOpenAdvanced={() => navigateTo('settings')}
-            onLog={addLog}
-          />
-        )}
-
-        {activeView === 'diagnostics' && (
-          <DiagnosticsView
-            config={config}
-            signalState={signalState}
-            logs={logs}
-            traces={traces}
-            onSignalStateChange={setSignalState}
-            onResetDefaults={handleResetDefaults}
-            onResetCycle={handleResetCycle}
-            onLog={addLog}
-            onTrace={addTrace}
-          />
-        )}
-
-        {activeView === 'settings' && (
-          <AdvancedSettingsView
-            config={config}
-            onSave={(nextCfg) => setConfig(nextCfg)}
-            onResetDefaults={handleResetDefaults}
-            onLog={addLog}
-          />
-        )}
-      </main>
-    </div>
+    <AutoKioskScreen
+      key={activeView}
+      variant={activeView === 'kiosk_branch' ? 'branch' : 'express'}
+      config={config}
+      signalState={signalState}
+      isFullscreen={isFullscreen}
+      onToggleFullscreen={handleToggleFullscreen}
+      onUpdateConfig={handleUpdateConfig}
+      onNavigate={navigateTo}
+      onLog={addLog}
+      onTrace={addTrace}
+    />
   );
 }

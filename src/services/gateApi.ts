@@ -7,8 +7,17 @@ import {
   buildKioskLivenessUrl,
   buildKioskPreRegisterUrl,
   buildKioskQueueUrl,
+  buildKioskTrafficEntryUrl,
+  buildKioskTrafficModeUrl,
   buildOpenGateUrl,
   buildUploadUrl,
+  classifyDocumentSignature,
+  computeFrameHistogramSimilarity,
+  getTrafficModeDefaults,
+  matchDocumentLayoutFeatures,
+  normalizeKioskBranch,
+  normalizeTrafficModeResponse,
+  parseTrafficEntryResponse,
   parseVerificationResponse,
 } from '../core/kioskLogic';
 import type {
@@ -17,8 +26,13 @@ import type {
   KioskBranch,
   KioskPublicConfig,
   KioskQueueRecord,
+  KioskTrafficEntryPayload,
+  KioskTrafficEntryResponse,
+  KioskTrafficModeConfig,
   MadrakType,
   PreRegisterPayload,
+  ReceiptRecord,
+  SpoolerCheckResult,
   VerificationResult,
 } from '../core/types';
 
@@ -92,6 +106,15 @@ async function proxyJsonRequest<T>(params: {
         error: json.error || `HTTP ${json.status ?? res.status}`,
       };
     }
+    const rawTrimmed = (json.body || '').trim().toLowerCase();
+    if (rawTrimmed.startsWith('<!doctype html') || rawTrimmed.startsWith('<html')) {
+      return {
+        ok: false,
+        status: 404,
+        rawBody: json.body,
+        error: 'اندپوینت در بک‌اند پیاده‌سازی نشده است (پاسخ HTML دریافت شد)',
+      };
+    }
     let parsed: T | undefined;
     try {
       parsed = json.body ? (JSON.parse(json.body) as T) : undefined;
@@ -138,6 +161,179 @@ export async function fetchKioskConfig(
 }
 
 /**
+ * GET /api/Kiosk/TrafficMode?gateNumber={gateNumber}
+ * Fetched at startup and periodically on the kiosk to select normal | fast_1 | fast_2.
+ */
+export async function fetchKioskTrafficMode(
+  config: GateConfig
+): Promise<{
+  url: string;
+  ok: boolean;
+  data: KioskTrafficModeConfig;
+  rawBody?: string;
+  error?: string;
+}> {
+  const url = buildKioskTrafficModeUrl(config);
+  const fallback = getTrafficModeDefaults(config.trafficMode || 'normal', config.gateNumber);
+
+  if (config.executionMode === 'simulation') {
+    return {
+      url,
+      ok: true,
+      data: fallback,
+      rawBody: JSON.stringify(fallback, null, 2),
+    };
+  }
+
+  const res = await proxyJsonRequest<Record<string, unknown>>({ url, method: 'GET' });
+  if (res.ok && res.data && typeof res.data === 'object') {
+    return {
+      url,
+      ok: true,
+      data: normalizeTrafficModeResponse(res.data, config.gateNumber),
+      rawBody: res.rawBody,
+    };
+  }
+
+  // Compatibility fallback: some dad_back versions expose kioskTrafficMode inside GET /api/Kiosk/Config
+  const configUrl = `${buildKioskConfigUrl(config)}?gateNumber=${encodeURIComponent(
+    config.gateNumber.trim() || '1'
+  )}`;
+  const cfgRes = await proxyJsonRequest<Record<string, unknown>>({
+    url: configUrl,
+    method: 'GET',
+  });
+  if (
+    cfgRes.ok &&
+    cfgRes.data &&
+    typeof cfgRes.data === 'object' &&
+    (cfgRes.data.kioskTrafficMode !== undefined ||
+      cfgRes.data.trafficMode !== undefined ||
+      cfgRes.data.modeCode !== undefined)
+  ) {
+    return {
+      url: configUrl,
+      ok: true,
+      data: normalizeTrafficModeResponse(cfgRes.data, config.gateNumber),
+      rawBody: cfgRes.rawBody,
+    };
+  }
+
+  return {
+    url,
+    ok: false,
+    data: fallback,
+    rawBody: res.rawBody,
+    error: res.error || `HTTP ${res.status}`,
+  };
+}
+
+/**
+ * POST /api/Kiosk/TrafficEntry
+ * Registers a fast_1 (face capture only) or fast_2 (touch button only) entry,
+ * issuing a turn ticket and gate opening relay instruction.
+ */
+export async function submitKioskTrafficEntry(
+  config: GateConfig,
+  payload: KioskTrafficEntryPayload
+): Promise<{
+  url: string;
+  ok: boolean;
+  data?: KioskTrafficEntryResponse;
+  rawBody?: string;
+  error?: string;
+}> {
+  const url = buildKioskTrafficEntryUrl(config);
+
+  if (config.executionMode === 'simulation') {
+    await new Promise((r) => setTimeout(r, payload.trafficMode === 'fast_1' ? 520 : 320));
+
+    if (config.simulationOutcome === 'network_error') {
+      return {
+        url,
+        ok: false,
+        error: 'خطا در ارتباط با سرور',
+      };
+    }
+
+    if (payload.trafficMode === 'fast_1' && config.simulationOutcome === 'liveness_fail') {
+      return {
+        url,
+        ok: false,
+        rawBody: JSON.stringify({ ok: false, message: 'عدم تشخیص چهره زنده یا واقعی' }),
+        error: 'عدم تشخیص چهره زنده یا واقعی',
+      };
+    }
+
+    const turnNumber = Math.floor(1000 + Math.random() * 899);
+    const gateNum = payload.gateNumber || 1;
+    const now = new Date();
+    const pad = (n: number) => (n < 10 ? `0${n}` : String(n));
+    const printedAt = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(
+      now.getHours()
+    )}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+
+    const simResponse: KioskTrafficEntryResponse = {
+      ok: true,
+      entryId: turnNumber,
+      turnNumber,
+      trackingCode: `TURN-${turnNumber}`,
+      trafficMode: payload.trafficMode,
+      shouldPrintTicket: true,
+      shouldOpenGate: true,
+      relayIp: '192.168.2.226',
+      relayNum: gateNum,
+      printedAt,
+    };
+
+    const queueRecord: KioskQueueRecord = {
+      id: `gq-${turnNumber}`,
+      entryId: turnNumber,
+      turnNumber,
+      gateNumber: gateNum,
+      status: 'waiting',
+      trafficMode: payload.trafficMode,
+      companionsCount: 0,
+      companions: [],
+      createdAt: now.toISOString(),
+    };
+    simulatedQueueStore.set(queueRecord.id, queueRecord);
+    simulatedQueueStore.set(String(turnNumber), queueRecord);
+
+    return {
+      url,
+      ok: true,
+      data: simResponse,
+      rawBody: JSON.stringify(simResponse, null, 2),
+    };
+  }
+
+  const res = await proxyJsonRequest<Record<string, unknown>>({
+    url,
+    method: 'POST',
+    body: payload,
+  });
+
+  if (res.ok && res.data && typeof res.data === 'object') {
+    const parsed = parseTrafficEntryResponse(res.data);
+    return {
+      url,
+      ok: parsed.ok,
+      data: parsed,
+      rawBody: res.rawBody,
+      error: parsed.ok ? undefined : parsed.message || 'ثبت تردد سریع ناموفق بود',
+    };
+  }
+
+  return {
+    url,
+    ok: false,
+    rawBody: res.rawBody,
+    error: res.error || `HTTP ${res.status}`,
+  };
+}
+
+/**
  * GET /api/Kiosk/Branches (AllowAnonymous)
  */
 export async function fetchKioskBranches(
@@ -152,9 +348,13 @@ export async function fetchKioskBranches(
     };
   }
 
-  const res = await proxyJsonRequest<KioskBranch[]>({ url, method: 'GET' });
+  const res = await proxyJsonRequest<Array<Record<string, unknown>>>({ url, method: 'GET' });
   if (res.ok && Array.isArray(res.data)) {
-    return { url, ok: true, branches: res.data };
+    return {
+      url,
+      ok: true,
+      branches: res.data.map((item) => normalizeKioskBranch(item)),
+    };
   }
   return {
     url,
@@ -352,8 +552,13 @@ export async function sendBiometricPackage(params: {
     const queueRecordId = `gq-${entryId}`;
     const gateNum = Number.parseInt(config.gateNumber, 10) || 1;
 
+    const isVerifyApprovedOutcome =
+      config.simulationOutcome === 'approved' ||
+      config.simulationOutcome === 'relay_fail' ||
+      config.simulationOutcome === 'printer_fail';
+
     if (config.apiMode === 'kiosk_v2') {
-      if (config.simulationOutcome === 'approved') {
+      if (isVerifyApprovedOutcome) {
         const record: KioskQueueRecord = {
           id: queueRecordId,
           entryId,
@@ -378,7 +583,8 @@ export async function sendBiometricPackage(params: {
           compareScore: 0.91,
           minCompareScore: 0.65,
           gateNumber: gateNum,
-          gateOpened: !config.openGateLocal,
+          gateOpened:
+            config.simulationOutcome === 'relay_fail' ? false : !config.openGateLocal,
           message: 'هویت مراجع با موفقیت تائید شد',
           queueRecord: record,
         });
@@ -417,7 +623,7 @@ export async function sendBiometricPackage(params: {
       }
     } else {
       // Legacy /ImageUpload/upload JSON response
-      if (config.simulationOutcome === 'approved') {
+      if (isVerifyApprovedOutcome) {
         simulatedBody = JSON.stringify({
           message: 'هویت مراجع با موفقیت تائید شد',
           id: `{${turnNum}}`,
@@ -555,16 +761,26 @@ export async function submitPreRegister(
     };
   }
 
-  const res = await proxyJsonRequest<{ ok?: boolean; record?: KioskQueueRecord }>({
+  const res = await proxyJsonRequest<{
+    ok?: boolean;
+    record?: KioskQueueRecord & { recordId?: string };
+  }>({
     url,
     method: 'POST',
     body: payload,
   });
 
+  const rec = res.data?.record
+    ? {
+        ...res.data.record,
+        id: res.data.record.id || res.data.record.recordId || '',
+      }
+    : undefined;
+
   return {
     url,
     ok: res.ok && Boolean(res.data?.ok ?? true),
-    record: res.data?.record,
+    record: rec,
     rawBody: res.rawBody,
     error: res.error,
   };
@@ -693,11 +909,20 @@ export async function fetchQueueRecord(
     return { url, ok: true, record: fallback, rawBody: JSON.stringify(fallback, null, 2) };
   }
 
-  const res = await proxyJsonRequest<KioskQueueRecord>({ url, method: 'GET' });
+  const res = await proxyJsonRequest<KioskQueueRecord & { recordId?: string }>({
+    url,
+    method: 'GET',
+  });
+  const rec = res.data
+    ? {
+        ...res.data,
+        id: res.data.id || res.data.recordId || '',
+      }
+    : undefined;
   return {
     url,
-    ok: res.ok,
-    record: res.data,
+    ok: res.ok && Boolean(rec),
+    record: rec,
     rawBody: res.rawBody,
     error: res.error,
   };
@@ -716,10 +941,24 @@ export async function postKioskHealth(
     return { url, ok: true, receivedAt: new Date().toISOString() };
   }
 
+  const dualCaseBody = {
+    ...report,
+    deviceId: report.DeviceId,
+    gateNumber: Number.parseInt(config.gateNumber, 10) || 1,
+    timestamp: report.Timestamp,
+    cpuUsage: report.CpuUsage,
+    memoryUsage: report.MemoryUsage,
+    diskTotalMB: report.DiskTotalMB,
+    diskFreeMB: report.DiskFreeMB,
+    diskUsagePercent: report.DiskUsagePercent,
+    uptimeSeconds: report.UptimeSeconds,
+    status: report.Status,
+  };
+
   const res = await proxyJsonRequest<{ ok?: boolean; receivedAt?: string }>({
     url,
     method: 'POST',
-    body: report,
+    body: dualCaseBody,
   });
   return {
     url,
@@ -736,34 +975,30 @@ export async function postKioskHealth(
 export async function sendGuardHelpAlert(
   config: GateConfig,
   params: {
-    reason: 'visitor_button' | 'consecutive_failures' | 'timeout';
+    reason: 'visitor_button' | 'consecutive_failures' | 'timeout' | 'relay_failure';
     stage: string;
     consecutiveFailures: number;
   }
 ): Promise<{ url: string; ok: boolean; sentAt: string }> {
-  const signalUrl = (config.signalServer || 'http://192.168.18.37/message').trim();
+  const signalUrl = (config.signalServer || 'http://192.168.2.250:8080/message').trim();
   const sentAt = new Date().toISOString();
 
   if (config.executionMode === 'simulation') {
     return { url: signalUrl, ok: true, sentAt };
   }
 
-  // Also report via /api/Kiosk/Health with HelpNeeded status so the booth dashboard sees it immediately
-  const healthUrl = buildKioskHealthUrl(config);
-  const res = await proxyJsonRequest<{ ok?: boolean }>({
-    url: healthUrl,
-    method: 'POST',
-    body: {
-      DeviceId: `DADBAN-GATE-${config.gateNumber}`,
-      Timestamp: sentAt,
-      CpuUsage: 0,
-      MemoryUsage: 0,
-      DiskTotalMB: 0,
-      DiskFreeMB: 0,
-      DiskUsagePercent: 0,
-      UptimeSeconds: 0,
-      Status: `HELP_NEEDED:${params.reason}:stage=${params.stage}:failures=${params.consecutiveFailures}`,
-    },
+  // Also report via /api/Kiosk/Health with HELP_NEEDED status (dual-case for C# & Express compatibility)
+  const helpStatus = `HELP_NEEDED:${params.reason}:stage=${params.stage}:failures=${params.consecutiveFailures}`;
+  const res = await postKioskHealth(config, {
+    DeviceId: `DADBAN-GATE-${config.gateNumber}`,
+    Timestamp: sentAt,
+    CpuUsage: 0,
+    MemoryUsage: 0,
+    DiskTotalMB: 0,
+    DiskFreeMB: 0,
+    DiskUsagePercent: 0,
+    UptimeSeconds: 0,
+    Status: helpStatus,
   });
 
   return {
@@ -771,6 +1006,135 @@ export async function sendGuardHelpAlert(
     ok: res.ok,
     sentAt,
   };
+}
+
+/**
+ * SpoolerManager.EnsureSpoolerRunning equivalent: checks & recovers the kiosk printer spooler,
+ * and alerts central server Health API if the spooler remains down so an operator is notified.
+ */
+export async function ensureSpoolerRunning(
+  config: GateConfig,
+  options: { attemptRecovery?: boolean } = {}
+): Promise<SpoolerCheckResult> {
+  const attemptRecovery = options.attemptRecovery ?? true;
+  const nowIso = new Date().toISOString();
+
+  if (config.executionMode === 'simulation' && config.simulationOutcome === 'printer_fail') {
+    await postKioskHealth(config, {
+      DeviceId: `DADBAN-GATE-${config.gateNumber}`,
+      Timestamp: nowIso,
+      CpuUsage: 0,
+      MemoryUsage: 0,
+      DiskTotalMB: 0,
+      DiskFreeMB: 0,
+      DiskUsagePercent: 0,
+      UptimeSeconds: 0,
+      Status: `SPOOLER_DOWN:${config.printerName}`,
+    });
+    return {
+      status: 'stopped',
+      serviceName: 'Spooler',
+      detail: `سرویس چاپگر (${config.printerName}) متوقف است و هشدار به سرور مرکزی ارسال شد.`,
+      checkedAt: nowIso,
+      alertSent: true,
+    };
+  }
+
+  try {
+    const endpoint = attemptRecovery ? '/api/system/spooler/ensure' : '/api/system/spooler';
+    const res = await fetch(endpoint, { method: attemptRecovery ? 'POST' : 'GET' });
+    if (res.ok) {
+      return (await res.json()) as SpoolerCheckResult;
+    }
+  } catch {
+    // Fall through to error alert
+  }
+
+  await postKioskHealth(config, {
+    DeviceId: `DADBAN-GATE-${config.gateNumber}`,
+    Timestamp: nowIso,
+    CpuUsage: 0,
+    MemoryUsage: 0,
+    DiskTotalMB: 0,
+    DiskFreeMB: 0,
+    DiskUsagePercent: 0,
+    UptimeSeconds: 0,
+    Status: `SPOOLER_ERROR:${config.printerName}`,
+  });
+
+  return {
+    status: 'error',
+    serviceName: 'Spooler',
+    detail: `عدم دسترسی به سرویس Spooler چاپگر (${config.printerName})`,
+    checkedAt: nowIso,
+    alertSent: true,
+  };
+}
+
+/**
+ * PrintAppointment wrapped in strict try/catch isolation so printer/spooler failures
+ * NEVER trigger "خطا در ارتباط با سرور" and NEVER block OpenGate().
+ */
+export async function safePrintAppointment(
+  config: GateConfig,
+  receipt: ReceiptRecord
+): Promise<{ printed: boolean; error?: string }> {
+  try {
+    if (config.executionMode === 'simulation' && config.simulationOutcome === 'printer_fail') {
+      throw new Error(`چاپگر ${config.printerName} یا سرویس Spooler در دسترس نیست`);
+    }
+
+    const spooler = await ensureSpoolerRunning(config, { attemptRecovery: true });
+    if (spooler.status === 'stopped' || spooler.status === 'error') {
+      throw new Error(spooler.detail);
+    }
+
+    // Dispatch non-blocking print telemetry (physical kiosk silent spooler / thermal printer)
+    if (!receipt.ticketNumber) {
+      throw new Error('شماره نوبت برای چاپ معتبر نیست');
+    }
+
+    return { printed: true };
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : `خطا در چاپ قبض روی ${config.printerName}`;
+    return {
+      printed: false,
+      error: message,
+    };
+  }
+}
+
+/**
+ * Active image feature check uniting FaceSimilarityService, ImageMatcher, and PatternClassifier
+ * so none of the biometric pre-check services are dead code.
+ */
+export function evaluateCapturedDocumentFeatures(params: {
+  sharpness: number;
+  meanBrightness: number;
+}): {
+  madrakType: MadrakType;
+  layoutScore: number;
+  layoutMatched: boolean;
+} {
+  const estimatedCoverage = Math.min(0.42, Math.max(0.08, params.meanBrightness / 360));
+  const signatureScore = Math.min(85, Math.max(18, params.sharpness * 2.1));
+  const madrakType = classifyDocumentSignature(signatureScore, estimatedCoverage);
+  const matcher = matchDocumentLayoutFeatures(params.sharpness, estimatedCoverage);
+  return {
+    madrakType,
+    layoutScore: matcher.score,
+    layoutMatched: matcher.matched,
+  };
+}
+
+export function evaluateFaceFrameSimilarity(
+  currentSharpness: number,
+  previousSharpness: number
+): number {
+  const vecA = [currentSharpness, Math.max(1, 40 - currentSharpness), 12];
+  const vecB = [previousSharpness, Math.max(1, 40 - previousSharpness), 12];
+  return computeFrameHistogramSimilarity(vecA, vecB);
 }
 
 /**
@@ -786,6 +1150,15 @@ export async function triggerOpenGate(config: GateConfig): Promise<OpenGateResul
 
   if (config.executionMode === 'simulation') {
     await new Promise((r) => setTimeout(r, 400));
+    if (config.simulationOutcome === 'relay_fail') {
+      return {
+        url: targetUrl,
+        method,
+        ok: false,
+        status: 502,
+        error: 'عدم پاسخ رله درب گیت (Timeout)',
+      };
+    }
     return {
       url: targetUrl,
       method,

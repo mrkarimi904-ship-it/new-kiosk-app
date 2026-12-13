@@ -1,0 +1,13 @@
+{
+  "port": 3000,
+  "backendUrl": "http://192.168.2.250:8080",
+  "gateNumber": "1",
+  "branchName": "دادسرای انقلاب اسلامی تهران",
+  "printerName": "POS80",
+  "trafficMode": "normal",
+  "syncTrafficModeFromServer": true,
+  "entryMode": "express",
+  "executionMode": "live",
+  "openGateLocal": false,
+  "gateRelayAddress": "http://172.16.2.15/?Command(DriveRelay1,5000)"
+}

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -14,11 +15,14 @@ import {
   LayoutGrid,
   Loader2,
   MapPin,
+  Maximize2,
+  Minimize2,
   Printer,
   Scale,
   Settings2,
   ShieldAlert,
   ShieldCheck,
+  Ticket,
   Users,
   Volume2,
   VolumeX,
@@ -33,15 +37,22 @@ import {
   buildOpenGateUrl,
   buildPreRegisterPayload,
   buildTouchCompanions,
+  buildTrafficEntryPayload,
   buildUploadUrl,
+  decideOpenGateTransition,
+  decidePrintIsolation,
+  formatRoomLabel,
   getBranchVisualMeta,
   getPersianDateTime,
   getTimeNow,
+  getTrafficModeDefaults,
+  getTrafficModeLabel,
   isFrameCorrupted,
   isTouchDebounced,
   selectSharpestFrame,
   shouldAutoTriggerGuardAlert,
   toPersianNumbers,
+  validateBiometricPackageInputs,
 } from '../core/kioskLogic';
 import type {
   ActiveView,
@@ -53,6 +64,8 @@ import type {
   KioskBranch,
   KioskQueueRecord,
   KioskScreenVariant,
+  KioskTrafficMode,
+  KioskTrafficModeConfig,
   ReceiptRecord,
   SignalConnectionState,
   VerificationResult,
@@ -61,11 +74,16 @@ import { HandCardSlotAnimation } from './HandCardSlotAnimation';
 import { ThermalReceipt } from './ThermalReceipt';
 import {
   computeCanvasMetrics,
+  evaluateCapturedDocumentFeatures,
+  evaluateFaceFrameSimilarity,
   fetchKioskBranches,
   fetchKioskConfig,
+  fetchKioskTrafficMode,
   imageUrlToCroppedDataUrls,
+  safePrintAppointment,
   sendBiometricPackage,
   sendGuardHelpAlert,
+  submitKioskTrafficEntry,
   submitPreRegister,
   triggerOpenGate,
 } from '../services/gateApi';
@@ -79,6 +97,9 @@ interface AutoKioskScreenProps {
   variant: KioskScreenVariant;
   config: GateConfig;
   signalState: SignalConnectionState;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
+  onUpdateConfig?: (partial: Partial<GateConfig>) => void;
   onNavigate: (view: ActiveView) => void;
   onLog: (level: 'INFO' | 'WARN' | 'ERROR', message: string) => void;
   onTrace: (trace: Omit<EndpointTrace, 'id' | 'timestamp'>) => void;
@@ -116,11 +137,23 @@ export function AutoKioskScreen({
   variant,
   config,
   signalState,
+  isFullscreen = false,
+  onToggleFullscreen,
+  onUpdateConfig,
   onNavigate,
   onLog,
   onTrace,
 }: AutoKioskScreenProps) {
-  const [stage, setStage] = useState<AutoKioskStage>('detecting_face');
+  const initialMode: KioskTrafficMode = config.trafficMode || 'normal';
+  const [trafficModeConfig, setTrafficModeConfig] = useState<KioskTrafficModeConfig>(() =>
+    getTrafficModeDefaults(initialMode, config.gateNumber)
+  );
+  const activeTrafficMode = trafficModeConfig.kioskTrafficMode;
+
+  const [stage, setStage] = useState<AutoKioskStage>(() =>
+    initialMode === 'fast_2' ? 'fast_button_ready' : 'detecting_face'
+  );
+  const [fastSubmitting, setFastSubmitting] = useState<boolean>(false);
   const [capturedCount, setCapturedCount] = useState<number>(0);
   const [branchTitle, setBranchTitle] = useState<string>(config.branchName);
   const [branches, setBranches] = useState<KioskBranch[]>([]);
@@ -137,21 +170,24 @@ export function AutoKioskScreen({
   // Accessibility: Voice guidance, captions, touch debounce, failure counter & guard alert
   const [voiceMuted, setVoiceMuted] = useState<boolean>(false);
   const [activeVoiceCaption, setActiveVoiceCaption] = useState<string>(
-    STAGE_VOICE_PROMPTS.detecting_face
+    initialMode === 'fast_2'
+      ? STAGE_VOICE_PROMPTS.fast_button_ready
+      : initialMode === 'fast_1'
+        ? STAGE_VOICE_PROMPTS.detecting_face_fast1
+        : STAGE_VOICE_PROMPTS.detecting_face
   );
   const [consecutiveFailures, setConsecutiveFailures] = useState<number>(0);
   const [guardHelpModal, setGuardHelpModal] = useState<{
-    reason: 'visitor_button' | 'consecutive_failures' | 'timeout';
+    reason: 'visitor_button' | 'consecutive_failures' | 'timeout' | 'relay_failure';
   } | null>(null);
+  const [gateRelayFailed, setGateRelayFailed] = useState<boolean>(false);
+  const [gateRelayError, setGateRelayError] = useState<string>('');
+  const [printWarning, setPrintWarning] = useState<string>('');
   const [interactionNonce, setInteractionNonce] = useState<number>(0);
-  const [normalizedCardDeg] = useState<number>(() =>
-    autoNormalizeCardAngle(config.madrakCameraRotationCart)
-  );
+  const normalizedCardDeg = autoNormalizeCardAngle(config.madrakCameraRotationCart);
 
-  // Discreet technician overlay menu & receipt preview modal
+  // Discreet mode selector modal (traffic mode & entry/branch mode only)
   const [operatorMenuOpen, setOperatorMenuOpen] = useState<boolean>(false);
-  const [receiptPreviewOpen, setReceiptPreviewOpen] = useState<boolean>(false);
-  const [previewSampleType, setPreviewSampleType] = useState<'express' | 'branch'>(variant);
 
   // Silent live WebRTC camera (automatically used if a physical camera is attached)
   const [webcamReady, setWebcamReady] = useState<boolean>(false);
@@ -159,6 +195,8 @@ export function AutoKioskScreen({
   const streamRef = useRef<MediaStream | null>(null);
   const mountedRef = useRef<boolean>(true);
   const bestFaceRef = useRef<CapturedFaceCandidate | null>(null);
+  const sendingLockRef = useRef<boolean>(false);
+  const madrakHasFrameRef = useRef<boolean>(false);
   const pipelineTokenRef = useRef<number>(0);
   const operatorMenuRef = useRef<boolean>(false);
   const lastTapMsRef = useRef<number>(0);
@@ -180,8 +218,12 @@ export function AutoKioskScreen({
   }, [voiceMuted]);
 
   useEffect(() => {
-    operatorMenuRef.current = operatorMenuOpen || receiptPreviewOpen || guardHelpModal !== null;
-  }, [operatorMenuOpen, receiptPreviewOpen, guardHelpModal]);
+    operatorMenuRef.current = operatorMenuOpen || guardHelpModal !== null;
+  }, [operatorMenuOpen, guardHelpModal]);
+
+  useEffect(() => {
+    setBranchTitle(config.branchName);
+  }, [config.branchName]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -191,24 +233,54 @@ export function AutoKioskScreen({
     };
   }, []);
 
-  // Load GET /api/Kiosk/Config and GET /api/Kiosk/Branches quietly on mount
+  // Load GET /api/Kiosk/Config, /Branches, and initial + periodic GET /api/Kiosk/TrafficMode?gateNumber=...
   useEffect(() => {
     let active = true;
-    Promise.all([fetchKioskConfig(config), fetchKioskBranches(config)]).then(
-      ([cfgRes, brRes]) => {
-        if (!active) return;
-        if (cfgRes.ok && cfgRes.data?.branchName) {
-          setBranchTitle(cfgRes.data.branchName);
-        }
-        if (brRes.ok && brRes.branches.length > 0) {
-          setBranches(brRes.branches);
-        }
+
+    const loadAll = async () => {
+      const [cfgRes, brRes, tmRes] = await Promise.all([
+        fetchKioskConfig(config),
+        fetchKioskBranches(config),
+        fetchKioskTrafficMode(config),
+      ]);
+      if (!active) return;
+      if (cfgRes.ok && cfgRes.data?.branchName) {
+        setBranchTitle(cfgRes.data.branchName);
       }
-    );
+      if (brRes.ok && brRes.branches.length > 0) {
+        setBranches(brRes.branches);
+      }
+      if (config.executionMode === 'simulation' || config.syncTrafficModeFromServer === false) {
+        setTrafficModeConfig(getTrafficModeDefaults(config.trafficMode || 'normal', config.gateNumber));
+      } else if (tmRes.ok) {
+        setTrafficModeConfig(tmRes.data);
+      }
+    };
+
+    void loadAll();
+
+    // Periodic polling for gate traffic mode changes from central server (15s interval)
+    const pollId = window.setInterval(async () => {
+      if (!active) return;
+      if (config.executionMode !== 'live' || config.syncTrafficModeFromServer === false) return;
+      const tmRes = await fetchKioskTrafficMode(config);
+      if (!active || !tmRes.ok) return;
+      setTrafficModeConfig((prev) => {
+        if (prev.kioskTrafficMode !== tmRes.data.kioskTrafficMode) {
+          onLog(
+            'INFO',
+            `حالت تردد کیوسک از سرور به‌روزرسانی شد: ${getTrafficModeLabel(tmRes.data.kioskTrafficMode)}`
+          );
+        }
+        return tmRes.data;
+      });
+    }, 15000);
+
     return () => {
       active = false;
+      window.clearInterval(pollId);
     };
-  }, [config]);
+  }, [config, onLog]);
 
   // Silently attempt live camera attachment (if kiosk hardware has USB webcam)
   useEffect(() => {
@@ -257,14 +329,18 @@ export function AutoKioskScreen({
   // Uses refs for stage/consecutiveFailures/voiceMuted so its identity remains stable across pipeline stages.
   const triggerGuardHelp = useCallback(
     async (
-      reason: 'visitor_button' | 'consecutive_failures' | 'timeout',
+      reason: 'visitor_button' | 'consecutive_failures' | 'timeout' | 'relay_failure',
       failuresOverride?: number
     ) => {
       const failures = failuresOverride ?? consecutiveFailuresRef.current;
       const currentStage = stageRef.current;
       setGuardHelpModal({ reason });
-      setActiveVoiceCaption(STAGE_VOICE_PROMPTS.help_requested);
-      speakPersianCalm(STAGE_VOICE_PROMPTS.help_requested, {
+      const voiceText =
+        reason === 'relay_failure'
+          ? STAGE_VOICE_PROMPTS.gate_relay_failed
+          : STAGE_VOICE_PROMPTS.help_requested;
+      setActiveVoiceCaption(voiceText);
+      speakPersianCalm(voiceText, {
         muted: voiceMutedRef.current,
         tone: 'alert',
       });
@@ -278,9 +354,11 @@ export function AutoKioskScreen({
       const reasonLabel =
         reason === 'visitor_button'
           ? 'فشار دکمه نیاز به کمک توسط مراجع'
-          : reason === 'consecutive_failures'
-            ? `هشدار خودکار پس از ${failures} بار خطای پیاپی احراز هویت`
-            : 'هشدار خودکار تاخیر طولانی مراجع در کیوسک';
+          : reason === 'relay_failure'
+            ? 'هشدار خودکار عدم پاسخ رله گیت پس از تائید هویت'
+            : reason === 'consecutive_failures'
+              ? `هشدار خودکار پس از ${failures} بار خطای پیاپی احراز هویت`
+              : 'هشدار خودکار تاخیر طولانی مراجع در کیوسک';
 
       onTrace({
         method: 'WS',
@@ -296,15 +374,24 @@ export function AutoKioskScreen({
 
   // Step-by-step Persian Voice Guidance + single automatic repeat if visitor pauses
   useEffect(() => {
-    if (operatorMenuOpen || receiptPreviewOpen || guardHelpModal !== null) return;
+    if (operatorMenuOpen || guardHelpModal !== null) return;
 
-    const prompt = STAGE_VOICE_PROMPTS[stage];
+    const prompt =
+      stage === 'gate_open' && gateRelayFailed
+        ? STAGE_VOICE_PROMPTS.gate_relay_failed
+        : stage === 'detecting_face' && activeTrafficMode === 'fast_1'
+          ? STAGE_VOICE_PROMPTS.detecting_face_fast1
+          : stage === 'verifying' && activeTrafficMode === 'fast_1'
+            ? STAGE_VOICE_PROMPTS.verifying_fast1
+            : STAGE_VOICE_PROMPTS[stage];
     const tone: 'prompt' | 'success' | 'alert' =
-      stage === 'gate_open' || stage === 'select_branch'
-        ? 'success'
-        : stage === 'rejected'
-          ? 'alert'
-          : 'prompt';
+      stage === 'gate_open' && gateRelayFailed
+        ? 'alert'
+        : stage === 'gate_open' || stage === 'select_branch' || stage === 'fast_button_ready'
+          ? 'success'
+          : stage === 'rejected'
+            ? 'alert'
+            : 'prompt';
 
     setActiveVoiceCaption(prompt);
     speakPersianCalm(prompt, { muted: voiceMuted, tone });
@@ -322,12 +409,23 @@ export function AutoKioskScreen({
     return () => {
       if (repeatTimer) window.clearTimeout(repeatTimer);
     };
-  }, [stage, cycleId, voiceMuted, operatorMenuOpen, receiptPreviewOpen, guardHelpModal]);
+  }, [
+    stage,
+    activeTrafficMode,
+    cycleId,
+    voiceMuted,
+    operatorMenuOpen,
+    guardHelpModal,
+    gateRelayFailed,
+  ]);
 
   const restartCycle = useCallback(() => {
     pipelineTokenRef.current += 1;
     bestFaceRef.current = null;
+    sendingLockRef.current = false;
+    madrakHasFrameRef.current = false;
     autoGuardTriggeredRef.current = false;
+    setFastSubmitting(false);
     setCapturedCount(0);
     setVerifyData(null);
     setSelectedRecord(null);
@@ -335,16 +433,19 @@ export function AutoKioskScreen({
     setCompanionCount(0);
     setSubmittingBranchId('');
     setRejectReason('');
-    setStage('detecting_face');
+    setGateRelayFailed(false);
+    setGateRelayError('');
+    setPrintWarning('');
+    setStage(activeTrafficMode === 'fast_2' ? 'fast_button_ready' : 'detecting_face');
     setCycleId((c) => c + 1);
-  }, []);
+  }, [activeTrafficMode]);
 
-  // Reset immediately when switching between Page 1 (express) and Page 2 (branch)
+  // Reset immediately when switching between Page 1 / Page 2 or changing TrafficMode
   useEffect(() => {
     setConsecutiveFailures(0);
     setGuardHelpModal(null);
     restartCycle();
-  }, [variant, restartCycle]);
+  }, [variant, activeTrafficMode, restartCycle]);
 
   const captureSingleFaceFrame = useCallback(
     async (frameIndex: number): Promise<CapturedFaceCandidate | 'corrupted'> => {
@@ -406,17 +507,29 @@ export function AutoKioskScreen({
   );
 
   const actuateGate = useCallback(
-    async (alreadyOpenedByVerify?: boolean) => {
+    async (
+      alreadyOpenedByVerify?: boolean
+    ): Promise<{ ok: boolean; error?: string; userMessage: string }> => {
       if (
         config.apiMode === 'kiosk_v2' &&
         !config.openGateLocal &&
-        alreadyOpenedByVerify
+        alreadyOpenedByVerify === true
       ) {
         onLog('INFO', 'درب گیت توسط سرور مرکزی (Verify) بازگشایی شد.');
-        return;
+        return {
+          ok: true,
+          userMessage: 'درب گیت باز شد · لطفاً عبور کنید',
+        };
       }
       const gateUrl = buildOpenGateUrl(config);
       const res = await triggerOpenGate(config);
+      const transition = decideOpenGateTransition({
+        verifyApproved: true,
+        gateOpenedByServer: false,
+        relayAttemptedOk: res.ok,
+        relayError: res.error,
+      });
+
       onTrace({
         method: res.method,
         url: gateUrl,
@@ -425,16 +538,22 @@ export function AutoKioskScreen({
         responsePreview: res.ok ? 'HTTP 200 OK' : res.error,
       });
       onLog(
-        res.ok ? 'INFO' : 'ERROR',
-        res.ok
+        transition.relayState === 'opened' ? 'INFO' : 'ERROR',
+        transition.relayState === 'opened'
           ? `درب گیت باز شد (${gateUrl})`
-          : `خطا در بازگشایی گیت: ${res.error || 'خطای رله'}`
+          : `خطا در بازگشایی گیت: ${transition.userMessage}`
       );
+
+      return {
+        ok: transition.relayState === 'opened',
+        error: transition.relayState === 'failed' ? transition.userMessage : undefined,
+        userMessage: transition.userMessage,
+      };
     },
     [config, variant, onLog, onTrace]
   );
 
-  // Automatic Hands-Free State Machine with generous patient timings for seniors
+  // Automatic Hands-Free State Machine with generous patient timings + strict try/finally lock hygiene
   useEffect(() => {
     let cancelled = false;
     const myToken = ++pipelineTokenRef.current;
@@ -452,21 +571,265 @@ export function AutoKioskScreen({
     };
 
     const runAutomaticPipeline = async () => {
-      // Step 1A: Visitor steps in front of the kiosk -> automatic face alignment
-      await sleep(1600);
-      await waitWhileModalOpen();
-      if (isStale()) return;
+      // Mode fast_2 (Touch "دریافت شماره" button): wait on fast_button_ready without camera/card scan
+      if (activeTrafficMode === 'fast_2') {
+        setStage('fast_button_ready');
+        return;
+      }
 
-      // Step 1B: Automatic 5-frame sharpness capture
-      setStage('capturing_face');
-      const frames: CapturedFaceCandidate[] = [];
-      for (let i = 1; i <= 5; i++) {
-        await sleep(260);
+      try {
+        // Step 1A: Visitor steps in front of the kiosk -> automatic face alignment
+        await sleep(1600);
+        await waitWhileModalOpen();
         if (isStale()) return;
-        const candidate = await captureSingleFaceFrame(i);
-        if (candidate === 'corrupted') {
-          setRejectReason('تصویر دوربین واضح نیست؛ لطفاً مجدداً مقابل دوربین قرار بگیرید');
+
+        // Step 1B: Automatic 5-frame sharpness capture + FaceSimilarityService consistency check
+        setStage('capturing_face');
+        const frames: CapturedFaceCandidate[] = [];
+        const similarityScores: number[] = [];
+        for (let i = 1; i <= 5; i++) {
+          await sleep(260);
+          if (isStale()) return;
+          const candidate = await captureSingleFaceFrame(i);
+          if (candidate === 'corrupted') {
+            setRejectReason('تصویر دوربین واضح نیست؛ لطفاً مجدداً مقابل دوربین قرار بگیرید');
+            setStage('rejected');
+            setConsecutiveFailures((prev) => {
+              const next = prev + 1;
+              if (
+                shouldAutoTriggerGuardAlert({
+                  consecutiveFailures: next,
+                  idleSecondsInStage: 0,
+                })
+              ) {
+                void triggerGuardHelp('consecutive_failures', next);
+              }
+              return next;
+            });
+            await sleep(4200);
+            await waitWhileModalOpen();
+            if (!cancelled && mountedRef.current) restartCycle();
+            return;
+          }
+          if (frames.length > 0) {
+            similarityScores.push(
+              evaluateFaceFrameSimilarity(
+                candidate.sharpness,
+                frames[frames.length - 1].sharpness
+              )
+            );
+          }
+          frames.push(candidate);
+          setCapturedCount(i);
+        }
+
+        const avgSim =
+          similarityScores.length > 0
+            ? Math.round(
+                (similarityScores.reduce((a, b) => a + b, 0) / similarityScores.length) * 100
+              )
+            : 100;
+
+        const best = selectSharpestFrame(frames);
+        if (!best || isStale()) return;
+        bestFaceRef.current = best.best;
+        onLog(
+          'INFO',
+          `چهره مراجع به‌صورت خودکار ثبت شد (فریم #${best.best.id} · همگنی فریم‌ها: ${toPersianNumbers(avgSim)}٪).`
+        );
+
+        // =====================================================================
+        // FAST_1 MODE: Face capture ONLY -> skip ID card -> POST /api/Kiosk/TrafficEntry
+        // =====================================================================
+        if (activeTrafficMode === 'fast_1') {
+          if (sendingLockRef.current) return;
+          sendingLockRef.current = true;
+          setStage('verifying');
+
+          const entryPayload = buildTrafficEntryPayload({
+            gateNumber: config.gateNumber,
+            deviceId: `kiosk-${config.gateNumber}`,
+            trafficMode: 'fast_1',
+            faceImageBase64: best.best.cropDataUrl,
+            faceFrameAddr: `/Data/kiosk/${config.gateNumber}/face.jpg`,
+            livenessScore: 0.98,
+          });
+          const entryRes = await submitKioskTrafficEntry(config, entryPayload);
+          if (isStale()) return;
+
+          onTrace({
+            method: 'POST',
+            url: entryRes.url,
+            detail: `تردد سریع ۱ (فقط عکس چهره · گیت ${config.gateNumber})`,
+            status: entryRes.ok ? 'ok' : 'error',
+            responsePreview: entryRes.rawBody || entryRes.error,
+          });
+
+          if (!entryRes.ok || !entryRes.data) {
+            const msg = entryRes.error || 'خطا در ثبت تردد سریع';
+            setRejectReason(msg);
+            setStage('rejected');
+            onLog('WARN', `خطا در تردد سریع ۱: ${msg}`);
+            setConsecutiveFailures((prev) => {
+              const next = prev + 1;
+              if (
+                shouldAutoTriggerGuardAlert({
+                  consecutiveFailures: next,
+                  idleSecondsInStage: 0,
+                })
+              ) {
+                void triggerGuardHelp('consecutive_failures', next);
+              }
+              return next;
+            });
+            sendingLockRef.current = false;
+            await sleep(4200);
+            await waitWhileModalOpen();
+            if (!cancelled && mountedRef.current) restartCycle();
+            return;
+          }
+
+          sendingLockRef.current = false;
+          setConsecutiveFailures(0);
+          const entry = entryRes.data;
+          const turnStr = String(entry.turnNumber || entry.entryId || 1001);
+          setVerifyData({
+            kind: 'approved',
+            rawMessage: entry.message || 'تائید شد',
+            displayMessage: 'درب باز شد، لطفاً عبور کنید و برگه نوبت را بردارید',
+            ticketNumber: turnStr,
+            entryId: entry.entryId,
+            queueRecordId: `gq-${entry.entryId || entry.turnNumber}`,
+            trafficMode: 'fast_1',
+            trackingCode: entry.trackingCode,
+            relayIp: entry.relayIp,
+            relayNum: entry.relayNum,
+            printedAt: entry.printedAt,
+            gateOpened: entry.shouldOpenGate,
+          });
+          onLog(
+            'INFO',
+            `تردد سریع ۱ ثبت شد — نوبت ${turnStr} (${entry.trackingCode})${entry.relayIp ? ` · رله ${entry.relayIp}#${entry.relayNum ?? 1}` : ''}`
+          );
+
+          if (entry.shouldPrintTicket) {
+            const now = new Date();
+            const receiptForPrint: ReceiptRecord = {
+              ticketNumber: turnStr,
+              entryId: entry.entryId,
+              queueRecordId: `gq-${entry.entryId || entry.turnNumber}`,
+              trackingCode: entry.trackingCode,
+              trafficMode: 'fast_1',
+              jalaliDate: getPersianDateTime(now, true),
+              timeStr: getTimeNow(now),
+              branchName: branchTitle,
+              gateNumber: config.gateNumber,
+              printerName: config.printerName,
+              madrakType: 'Cart',
+            };
+            const printRes = await safePrintAppointment(config, receiptForPrint);
+            const printIso = decidePrintIsolation({
+              printOk: printRes.printed,
+              printError: printRes.error,
+            });
+            if (printIso.printerWarning) {
+              setPrintWarning(printIso.printerWarning);
+              onLog('WARN', `PrintAppointment Warning (Isolated): ${printIso.printerWarning}`);
+            }
+          }
+
+          if (isStale()) return;
+
+          if (entry.shouldOpenGate) {
+            const gateRes = await actuateGate(false);
+            if (isStale()) return;
+            if (!gateRes.ok) {
+              setGateRelayFailed(true);
+              setGateRelayError(gateRes.error || gateRes.userMessage);
+              void triggerGuardHelp('relay_failure', 0);
+            } else {
+              setGateRelayFailed(false);
+              setGateRelayError('');
+            }
+          }
+
+          setStage('gate_open');
+          await sleep(5500);
+          await waitWhileModalOpen();
+          if (!cancelled && mountedRef.current) restartCycle();
+          return;
+        }
+
+        // =====================================================================
+        // NORMAL MODE: Step 2 -> National ID card in slot -> Verify
+        // =====================================================================
+        setStage('awaiting_card');
+        await sleep(5200);
+        await waitWhileModalOpen();
+        if (isStale()) return;
+
+        // Step 3: Biometric verification + PatternClassifier/ImageMatcher + safe lock guards
+        if (sendingLockRef.current || madrakHasFrameRef.current) return;
+        sendingLockRef.current = true;
+        madrakHasFrameRef.current = true;
+
+        setStage('verifying');
+        const docImages = await imageUrlToCroppedDataUrls(
+          CARD_SAMPLE_URL,
+          { rx: 0.23, ry: 0.4, rw: 0.16, rh: 0.34 },
+          autoNormalizeCardAngle(config.madrakCameraRotationCart)
+        );
+        if (isStale()) return;
+
+        const docEval = evaluateCapturedDocumentFeatures({
+          sharpness: docImages.sharpness,
+          meanBrightness: 145,
+        });
+        const lockCheck = validateBiometricPackageInputs({
+          faceFullDataUrl: best.best.fullDataUrl,
+          faceCropDataUrl: best.best.cropDataUrl,
+          docCrops: [docImages.fullDataUrl, docImages.cropDataUrl],
+        });
+        if (!lockCheck.valid) {
+          sendingLockRef.current = false;
+          madrakHasFrameRef.current = false;
+          onLog('WARN', lockCheck.error || 'تعداد فریم مدرک نامعتبر است؛ قفل آزاد شد.');
+          setStage('awaiting_card');
+          return;
+        }
+        onLog(
+          'INFO',
+          `تطبیق الگوی مدرک (${docEval.madrakType} · امتیاز ImageMatcher: ${toPersianNumbers(Math.round(docEval.layoutScore * 100))}٪)`
+        );
+
+        const uploadUrl = buildUploadUrl(config, 'Cart');
+        const response = await sendBiometricPackage({
+          config,
+          currentMadrak: 'Cart',
+          faceFullDataUrl: best.best.fullDataUrl,
+          faceCropDataUrl: best.best.cropDataUrl,
+          docFullDataUrl: docImages.fullDataUrl,
+          docCropDataUrl: docImages.cropDataUrl,
+        });
+        if (isStale()) return;
+
+        onTrace({
+          method: 'POST',
+          url: uploadUrl,
+          detail: `کیوسک خودکار (${variant}) · 4x JPEG`,
+          status: !response.networkError && response.parsed.kind === 'approved' ? 'ok' : 'error',
+          responsePreview: response.rawBody || response.networkError,
+        });
+
+        if (response.networkError || response.parsed.kind !== 'approved') {
+          const msg =
+            response.networkError ||
+            response.parsed.displayMessage ||
+            'عدم تطابق چهره با مدرک هویتی';
+          setRejectReason(msg);
           setStage('rejected');
+          onLog('WARN', `عدم تائید در کیوسک خودکار: ${msg}`);
+
           setConsecutiveFailures((prev) => {
             const next = prev + 1;
             if (
@@ -479,103 +842,88 @@ export function AutoKioskScreen({
             }
             return next;
           });
-          await sleep(4200);
+
+          sendingLockRef.current = false;
+          madrakHasFrameRef.current = false;
+          await sleep(4500);
           await waitWhileModalOpen();
           if (!cancelled && mountedRef.current) restartCycle();
           return;
         }
-        frames.push(candidate);
-        setCapturedCount(i);
-      }
 
-      const best = selectSharpestFrame(frames);
-      if (!best || isStale()) return;
-      bestFaceRef.current = best.best;
-      onLog('INFO', `چهره مراجع به‌صورت خودکار ثبت شد (فریم #${best.best.id}).`);
+        // Approved! Reset failure streak & upload locks
+        sendingLockRef.current = false;
+        madrakHasFrameRef.current = false;
+        setConsecutiveFailures(0);
+        setVerifyData({ ...response.parsed, trafficMode: 'normal' });
+        onLog(
+          'INFO',
+          `احراز هویت خودکار تائید شد — نوبت ${response.parsed.ticketNumber}`
+        );
 
-      // Step 2: Generous patient wait (5.2s) for elderly visitor to place National ID in under-monitor slot
-      setStage('awaiting_card');
-      await sleep(5200);
-      await waitWhileModalOpen();
-      if (isStale()) return;
+        if (variant === 'express') {
+          const now = new Date();
+          const receiptForPrint: ReceiptRecord = {
+            ticketNumber: response.parsed.ticketNumber || '1001',
+            entryId: response.parsed.entryId,
+            queueRecordId: response.parsed.queueRecordId,
+            trafficMode: 'normal',
+            jalaliDate: getPersianDateTime(now, true),
+            timeStr: getTimeNow(now),
+            branchName: branchTitle,
+            gateNumber: config.gateNumber,
+            printerName: config.printerName,
+            madrakType: 'Cart',
+          };
 
-      // Step 3: Biometric verification + 4-way card orientation auto-normalization
-      setStage('verifying');
-      const docImages = await imageUrlToCroppedDataUrls(
-        CARD_SAMPLE_URL,
-        { rx: 0.23, ry: 0.4, rw: 0.16, rh: 0.34 },
-        autoNormalizeCardAngle(config.madrakCameraRotationCart)
-      );
-      if (isStale()) return;
-
-      const uploadUrl = buildUploadUrl(config, 'Cart');
-      const response = await sendBiometricPackage({
-        config,
-        currentMadrak: 'Cart',
-        faceFullDataUrl: best.best.fullDataUrl,
-        faceCropDataUrl: best.best.cropDataUrl,
-        docFullDataUrl: docImages.fullDataUrl,
-        docCropDataUrl: docImages.cropDataUrl,
-      });
-      if (isStale()) return;
-
-      onTrace({
-        method: 'POST',
-        url: uploadUrl,
-        detail: `کیوسک خودکار (${variant}) · 4x JPEG`,
-        status: !response.networkError && response.parsed.kind === 'approved' ? 'ok' : 'error',
-        responsePreview: response.rawBody || response.networkError,
-      });
-
-      if (response.networkError || response.parsed.kind !== 'approved') {
-        const msg =
-          response.networkError ||
-          response.parsed.displayMessage ||
-          'عدم تطابق چهره با مدرک هویتی';
-        setRejectReason(msg);
-        setStage('rejected');
-        onLog('WARN', `عدم تائید در کیوسک خودکار: ${msg}`);
-
-        setConsecutiveFailures((prev) => {
-          const next = prev + 1;
-          if (
-            shouldAutoTriggerGuardAlert({
-              consecutiveFailures: next,
-              idleSecondsInStage: 0,
-            })
-          ) {
-            void triggerGuardHelp('consecutive_failures', next);
+          // Isolated PrintAppointment: printer/spooler faults NEVER block OpenGate and NEVER claim network error
+          const printRes = await safePrintAppointment(config, receiptForPrint);
+          const printIso = decidePrintIsolation({
+            printOk: printRes.printed,
+            printError: printRes.error,
+          });
+          if (printIso.printerWarning) {
+            setPrintWarning(printIso.printerWarning);
+            onLog('WARN', `PrintAppointment Warning (Isolated): ${printIso.printerWarning}`);
           }
-          return next;
-        });
 
-        await sleep(4500);
-        await waitWhileModalOpen();
-        if (!cancelled && mountedRef.current) restartCycle();
-        return;
-      }
+          if (isStale()) return;
 
-      // Approved! Reset failure streak
-      setConsecutiveFailures(0);
-      setVerifyData(response.parsed);
-      onLog(
-        'INFO',
-        `احراز هویت خودکار تائید شد — نوبت ${response.parsed.ticketNumber}`
-      );
+          // Verify OpenGate result strictly so relay errors NEVER show a false green "Enter" screen
+          const gateRes = await actuateGate(response.parsed.gateOpened);
+          if (isStale()) return;
+          if (!gateRes.ok) {
+            setGateRelayFailed(true);
+            setGateRelayError(gateRes.error || gateRes.userMessage);
+            void triggerGuardHelp('relay_failure', 0);
+          } else {
+            setGateRelayFailed(false);
+            setGateRelayError('');
+          }
 
-      if (variant === 'express') {
-        await actuateGate(response.parsed.gateOpened);
-        if (isStale()) return;
-        setStage('gate_open');
-        await sleep(6500);
-        await waitWhileModalOpen();
-        if (!cancelled && mountedRef.current) restartCycle();
-        return;
-      }
+          setStage('gate_open');
+          await sleep(6500);
+          await waitWhileModalOpen();
+          if (!cancelled && mountedRef.current) restartCycle();
+          return;
+        }
 
-      // Page 2: Branch Selection Gate — Show full-screen touch-only destination branches
-      if (!isStale()) {
-        setStage('select_branch');
+        // Page 2: Branch Selection Gate — Show full-screen touch-only destination branches
+        if (!isStale()) {
+          setStage('select_branch');
+        }
+      } catch (err) {
+        if (!isStale()) {
+          const msg = err instanceof Error ? err.message : 'خطای غیرمنتظره در کیوسک';
+          onLog('ERROR', `Pipeline exception: ${msg}`);
+          setRejectReason('خطای موقت در پردازش تصویر؛ لطفاً مجدداً تلاش کنید');
+          setStage('rejected');
+          await sleep(4000);
+          if (!cancelled && mountedRef.current) restartCycle();
+        }
+      } finally {
+        sendingLockRef.current = false;
+        madrakHasFrameRef.current = false;
       }
     };
 
@@ -587,6 +935,8 @@ export function AutoKioskScreen({
   }, [
     cycleId,
     variant,
+    activeTrafficMode,
+    branchTitle,
     config,
     captureSingleFaceFrame,
     actuateGate,
@@ -598,7 +948,7 @@ export function AutoKioskScreen({
 
   // Generous 60s timeout + prolonged inactivity automatic guard alert on Page 2 branch selection
   useEffect(() => {
-    if (stage !== 'select_branch' || operatorMenuOpen || receiptPreviewOpen || guardHelpModal !== null) {
+    if (stage !== 'select_branch' || operatorMenuOpen || guardHelpModal !== null) {
       return;
     }
 
@@ -627,7 +977,6 @@ export function AutoKioskScreen({
   }, [
     stage,
     operatorMenuOpen,
-    receiptPreviewOpen,
     guardHelpModal,
     companionCount,
     interactionNonce,
@@ -646,6 +995,109 @@ export function AutoKioskScreen({
     return true;
   };
 
+  // Mode fast_2: Single-tap "دریافت شماره" button -> POST /api/Kiosk/TrafficEntry -> Print -> Open Gate
+  const handleFast2TicketClick = async () => {
+    if (fastSubmitting) return;
+    if (!markTouchAccepted()) return;
+
+    setFastSubmitting(true);
+    setPrintWarning('');
+    setGateRelayFailed(false);
+    setGateRelayError('');
+
+    try {
+      const payload = buildTrafficEntryPayload({
+        gateNumber: config.gateNumber,
+        deviceId: `kiosk-${config.gateNumber}`,
+        trafficMode: 'fast_2',
+      });
+      const res = await submitKioskTrafficEntry(config, payload);
+      onTrace({
+        method: 'POST',
+        url: res.url,
+        detail: `تردد سریع ۲ (دکمه دریافت شماره · گیت ${config.gateNumber})`,
+        status: res.ok ? 'ok' : 'error',
+        responsePreview: res.rawBody || res.error,
+      });
+
+      if (!res.ok || !res.data) {
+        const msg = res.error || 'خطا در صدور نوبت فوری';
+        setRejectReason(msg);
+        setStage('rejected');
+        onLog('WARN', `خطا در تردد سریع ۲: ${msg}`);
+        window.setTimeout(() => {
+          if (mountedRef.current) restartCycle();
+        }, 4000);
+        return;
+      }
+
+      const entry = res.data;
+      const turnStr = String(entry.turnNumber || entry.entryId || 1001);
+      setConsecutiveFailures(0);
+      setVerifyData({
+        kind: 'approved',
+        rawMessage: entry.message || 'نوبت صادر شد',
+        displayMessage: 'درب باز شد، لطفاً عبور کنید و برگه نوبت را بردارید',
+        ticketNumber: turnStr,
+        entryId: entry.entryId,
+        queueRecordId: `gq-${entry.entryId || entry.turnNumber}`,
+        trafficMode: 'fast_2',
+        trackingCode: entry.trackingCode,
+        relayIp: entry.relayIp,
+        relayNum: entry.relayNum,
+        printedAt: entry.printedAt,
+        gateOpened: entry.shouldOpenGate,
+      });
+
+      onLog(
+        'INFO',
+        `تردد سریع ۲ صادر شد — نوبت ${turnStr} (${entry.trackingCode})${entry.relayIp ? ` · رله ${entry.relayIp}#${entry.relayNum ?? 1}` : ''}`
+      );
+
+      if (entry.shouldPrintTicket) {
+        const now = new Date();
+        const receiptForPrint: ReceiptRecord = {
+          ticketNumber: turnStr,
+          entryId: entry.entryId,
+          queueRecordId: `gq-${entry.entryId || entry.turnNumber}`,
+          trackingCode: entry.trackingCode,
+          trafficMode: 'fast_2',
+          jalaliDate: getPersianDateTime(now, true),
+          timeStr: getTimeNow(now),
+          branchName: branchTitle,
+          gateNumber: config.gateNumber,
+          printerName: config.printerName,
+          madrakType: 'Cart',
+        };
+        const printRes = await safePrintAppointment(config, receiptForPrint);
+        const printIso = decidePrintIsolation({
+          printOk: printRes.printed,
+          printError: printRes.error,
+        });
+        if (printIso.printerWarning) {
+          setPrintWarning(printIso.printerWarning);
+          onLog('WARN', `PrintAppointment Warning (Isolated): ${printIso.printerWarning}`);
+        }
+      }
+
+      if (entry.shouldOpenGate) {
+        const gateRes = await actuateGate(false);
+        if (!gateRes.ok) {
+          setGateRelayFailed(true);
+          setGateRelayError(gateRes.error || gateRes.userMessage);
+          void triggerGuardHelp('relay_failure', 0);
+        }
+      }
+
+      setStage('gate_open');
+      window.setTimeout(() => {
+        if (mountedRef.current) restartCycle();
+      }, 5500);
+    } finally {
+      setFastSubmitting(false);
+    }
+  };
+
   // Speak a specific branch tile aloud without selecting it (for low-literacy visitors)
   const handleSpeakBranch = (branch: KioskBranch, meta: BranchVisualMeta) => {
     if (!markTouchAccepted()) return;
@@ -654,71 +1106,128 @@ export function AutoKioskScreen({
     speakPersianCalm(text, { muted: voiceMuted, tone: 'prompt', rate: 0.85 });
   };
 
-  // Page 2 Touch Handler: Visitor taps a destination branch tile -> POST /api/Kiosk/PreRegister -> Open Gate
+  // Page 2 Touch Handler: Visitor taps a destination branch tile -> POST /api/Kiosk/PreRegister -> Isolated Print -> Verified Open Gate
   const handleTouchBranch = async (branch: KioskBranch, meta: BranchVisualMeta) => {
     if (submittingBranchId || !verifyData) return;
     if (!markTouchAccepted()) return;
 
     setSubmittingBranchId(branch.id);
     setSelectedVisualMeta(meta);
+    setPrintWarning('');
+    setGateRelayFailed(false);
+    setGateRelayError('');
 
-    const turnNum = Number.parseInt(verifyData.ticketNumber, 10) || 1001;
-    const built = buildPreRegisterPayload({
-      entryId: verifyData.entryId ?? 0,
-      turnNumber: turnNum,
-      gateNumber: Number.parseInt(config.gateNumber, 10) || 1,
-      departmentId: branch.id,
-      nationalId: '',
-      fullName: '',
-      phone: '',
-      visitPurpose: '',
-      companions: buildTouchCompanions(companionCount),
-    });
-
-    if (built.payload) {
-      const res = await submitPreRegister(config, built.payload, branches);
-      onTrace({
-        method: 'POST',
-        url: res.url,
-        detail: `انتخاب لمسی شعبه (${branch.name} · شماره ${meta.number}) · همراهان: ${companionCount}`,
-        status: res.ok ? 'ok' : 'error',
-        responsePreview: res.rawBody || res.error,
+    try {
+      const turnNum = Number.parseInt(verifyData.ticketNumber, 10) || 1001;
+      const built = buildPreRegisterPayload({
+        entryId: verifyData.entryId ?? 0,
+        turnNumber: turnNum,
+        gateNumber: Number.parseInt(config.gateNumber, 10) || 1,
+        departmentId: branch.id,
+        nationalId: '',
+        fullName: '',
+        phone: '',
+        visitPurpose: '',
+        companions: buildTouchCompanions(companionCount),
       });
-      if (res.ok && res.record) {
-        setSelectedRecord(res.record);
-        onLog(
-          'INFO',
-          `مرکز مراجعه «${branch.name}» (مرکز ${toPersianNumbers(meta.number)} ${meta.colorName}) ثبت و با صف باجه همگام‌سازی شد.`
-        );
-      } else {
-        setSelectedRecord({
-          id: verifyData.queueRecordId || `gq-${turnNum}`,
-          entryId: verifyData.entryId ?? 0,
-          turnNumber: turnNum,
-          gateNumber: Number.parseInt(config.gateNumber, 10) || 1,
-          status: 'waiting',
-          departmentId: branch.id,
-          departmentName: branch.name,
-          building: branch.building,
-          floor: branch.floor,
-          roomNumber: branch.roomRange,
-          hostName: branch.defaultHost,
-          companionsCount: companionCount,
-          companions: buildTouchCompanions(companionCount),
-          createdAt: new Date().toISOString(),
+
+      let chosenRecord: KioskQueueRecord | undefined;
+      if (built.payload) {
+        const res = await submitPreRegister(config, built.payload, branches);
+        onTrace({
+          method: 'POST',
+          url: res.url,
+          detail: `انتخاب لمسی شعبه (${branch.name} · شماره ${meta.number}) · همراهان: ${companionCount}`,
+          status: res.ok ? 'ok' : 'error',
+          responsePreview: res.rawBody || res.error,
         });
+        if (res.ok && res.record) {
+          chosenRecord = res.record;
+          setSelectedRecord(res.record);
+          onLog(
+            'INFO',
+            `مرکز مراجعه «${branch.name}» (مرکز ${toPersianNumbers(meta.number)} ${meta.colorName}) ثبت و با صف باجه همگام‌سازی شد.`
+          );
+        } else {
+          chosenRecord = {
+            id: verifyData.queueRecordId || `gq-${turnNum}`,
+            entryId: verifyData.entryId ?? 0,
+            turnNumber: turnNum,
+            gateNumber: Number.parseInt(config.gateNumber, 10) || 1,
+            status: 'waiting',
+            departmentId: branch.id,
+            departmentName: branch.name,
+            building: branch.building,
+            floor: branch.floor,
+            roomNumber: branch.roomRange,
+            hostName: branch.defaultHost,
+            companionsCount: companionCount,
+            companions: buildTouchCompanions(companionCount),
+            createdAt: new Date().toISOString(),
+          };
+          setSelectedRecord(chosenRecord);
+        }
       }
+
+      const now = new Date();
+      const receiptForPrint: ReceiptRecord = {
+        ticketNumber: verifyData.ticketNumber || String(turnNum),
+        entryId: verifyData.entryId,
+        queueRecordId: chosenRecord?.id || verifyData.queueRecordId,
+        jalaliDate: getPersianDateTime(now, true),
+        timeStr: getTimeNow(now),
+        branchName: branchTitle,
+        gateNumber: config.gateNumber,
+        printerName: config.printerName,
+        madrakType: 'Cart',
+        departmentName: chosenRecord?.departmentName,
+        departmentLocation: chosenRecord
+          ? [
+              chosenRecord.building,
+              chosenRecord.floor,
+              formatRoomLabel(chosenRecord.roomNumber),
+            ]
+              .filter(Boolean)
+              .join(' · ')
+          : undefined,
+        hostName: chosenRecord?.hostName,
+        companionsCount: chosenRecord?.companionsCount,
+        branchVisualNumber: meta.number,
+        branchColorName: meta.colorName,
+        branchColorHex: meta.accentHex,
+      };
+
+      // Isolated PrintAppointment: printer/spooler failure NEVER aborts PreRegister or OpenGate
+      const printRes = await safePrintAppointment(config, receiptForPrint);
+      const printIso = decidePrintIsolation({
+        printOk: printRes.printed,
+        printError: printRes.error,
+      });
+      if (printIso.printerWarning) {
+        setPrintWarning(printIso.printerWarning);
+        onLog('WARN', `PrintAppointment Warning (Isolated): ${printIso.printerWarning}`);
+      }
+
+      // Strictly verify OpenGate relay response before showing green entry screen
+      const gateRes = await actuateGate(verifyData.gateOpened);
+      if (!gateRes.ok) {
+        setGateRelayFailed(true);
+        setGateRelayError(gateRes.error || gateRes.userMessage);
+        void triggerGuardHelp('relay_failure', 0);
+      }
+
+      setStage('gate_open');
+
+      window.setTimeout(() => {
+        if (mountedRef.current) {
+          restartCycle();
+        }
+      }, 6500);
+    } finally {
+      sendingLockRef.current = false;
+      madrakHasFrameRef.current = false;
+      setSubmittingBranchId('');
     }
-
-    await actuateGate(verifyData.gateOpened);
-    setSubmittingBranchId('');
-    setStage('gate_open');
-
-    window.setTimeout(() => {
-      if (mountedRef.current) {
-        restartCycle();
-      }
-    }, 6500);
   };
 
   const serverStatusLabel =
@@ -734,6 +1243,8 @@ export function AutoKioskScreen({
         ticketNumber: verifyData.ticketNumber,
         entryId: verifyData.entryId,
         queueRecordId: selectedRecord?.id || verifyData.queueRecordId,
+        trackingCode: verifyData.trackingCode,
+        trafficMode: verifyData.trafficMode || activeTrafficMode,
         jalaliDate: getPersianDateTime(nowForReceipt, true),
         timeStr: getTimeNow(nowForReceipt),
         branchName: branchTitle,
@@ -745,9 +1256,7 @@ export function AutoKioskScreen({
           ? [
               selectedRecord.building,
               selectedRecord.floor,
-              selectedRecord.roomNumber
-                ? `اتاق ${toPersianNumbers(selectedRecord.roomNumber)}`
-                : '',
+              formatRoomLabel(selectedRecord.roomNumber),
             ]
               .filter(Boolean)
               .join(' · ')
@@ -760,60 +1269,49 @@ export function AutoKioskScreen({
       }
     : null;
 
-  const firstBranchMeta = getBranchVisualMeta(0);
-  const sampleReceiptForModal: ReceiptRecord = {
-    ticketNumber: '1319',
-    entryId: 154,
-    queueRecordId: 'gq-154',
-    jalaliDate: getPersianDateTime(nowForReceipt, true),
-    timeStr: getTimeNow(nowForReceipt),
-    branchName: branchTitle,
-    gateNumber: config.gateNumber,
-    printerName: config.printerName,
-    madrakType: 'Cart',
-    ...(previewSampleType === 'branch'
-      ? {
-          departmentName: branches[0]?.name || 'شعبه اول بازپرسی',
-          departmentLocation: `${branches[0]?.building || 'ساختمان مرکزی'} · ${branches[0]?.floor || 'طبقه دوم'} · اتاق ${toPersianNumbers(branches[0]?.roomRange || '201-204')}`,
-          hostName: branches[0]?.defaultHost || 'دکتر کریمی',
-          companionsCount: 1,
-          branchVisualNumber: firstBranchMeta.number,
-          branchColorName: firstBranchMeta.colorName,
-          branchColorHex: firstBranchMeta.accentHex,
-        }
-      : {}),
-  };
-
   // Universal Traffic-Light Color Coding for Elderly / Low-Literacy Visitors:
-  // Green = Correct / Pass, Amber = Wait / Prepare, Red = Retry
+  // Green = Correct / Pass, Amber = Wait / Prepare / Relay Attention, Red = Retry
   const trafficLight =
-    stage === 'gate_open' || stage === 'select_branch' || stage === 'capturing_face'
+    stage === 'gate_open' && gateRelayFailed
       ? {
-          tone: 'green' as const,
-          badgeClass: 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200',
-          dotClass: 'bg-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.9)]',
-          label:
-            stage === 'gate_open'
-              ? 'سبز · تائید شد، لطفاً عبور کنید'
-              : stage === 'select_branch'
-                ? 'سبز · هویت شما تائید شد'
-                : 'سبز · چهره شناسایی شد، ثابت بمانید',
+          tone: 'amber' as const,
+          badgeClass: 'border-amber-400/70 bg-amber-500/20 text-amber-200',
+          dotClass: 'bg-amber-400 shadow-[0_0_12px_rgba(251,191,36,0.9)]',
+          label: 'هشدار رله · هویت تائید شد اما درب باز نشد',
         }
-      : stage === 'rejected'
+      : stage === 'gate_open' ||
+          stage === 'select_branch' ||
+          stage === 'capturing_face' ||
+          stage === 'fast_button_ready'
         ? {
-            tone: 'red' as const,
-            badgeClass: 'border-red-400/60 bg-red-500/20 text-red-200',
-            dotClass: 'bg-red-400 shadow-[0_0_12px_rgba(248,113,113,0.9)]',
-            label: 'قرمز · لطفاً دوباره تلاش کنید',
+            tone: 'green' as const,
+            badgeClass: 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200',
+            dotClass: 'bg-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.9)]',
+            label:
+              stage === 'gate_open'
+                ? 'سبز · تائید شد، لطفاً عبور کنید'
+                : stage === 'fast_button_ready'
+                  ? 'سبز · آماده صدور فوری نوبت'
+                  : stage === 'select_branch'
+                    ? 'سبز · هویت شما تائید شد'
+                    : 'سبز · چهره شناسایی شد، ثابت بمانید',
           }
-        : {
-            tone: 'amber' as const,
-            badgeClass: 'border-amber-400/60 bg-amber-500/20 text-amber-200',
-            dotClass: 'bg-amber-400 shadow-[0_0_12px_rgba(251,191,36,0.9)]',
-            label: 'زرد · کمی صبر کنید و راهنما را دنبال کنید',
-          };
+        : stage === 'rejected'
+          ? {
+              tone: 'red' as const,
+              badgeClass: 'border-red-400/60 bg-red-500/20 text-red-200',
+              dotClass: 'bg-red-400 shadow-[0_0_12px_rgba(248,113,113,0.9)]',
+              label: 'قرمز · لطفاً دوباره تلاش کنید',
+            }
+          : {
+              tone: 'amber' as const,
+              badgeClass: 'border-amber-400/60 bg-amber-500/20 text-amber-200',
+              dotClass: 'bg-amber-400 shadow-[0_0_12px_rgba(251,191,36,0.9)]',
+              label: 'زرد · کمی صبر کنید و راهنما را دنبال کنید',
+            };
 
   const showFloatingHelpButton =
+    stage === 'fast_button_ready' ||
     stage === 'detecting_face' ||
     stage === 'capturing_face' ||
     stage === 'awaiting_card' ||
@@ -831,8 +1329,8 @@ export function AutoKioskScreen({
         <button
           type="button"
           onClick={() => setOperatorMenuOpen(true)}
-          aria-label="منوی اپراتور کیوسک"
-          title="تغییر صفحه کیوسک / تنظیمات"
+          aria-label="تنظیم نوع تردد و محل مراجعه"
+          title="انتخاب نوع تردد و محل مراجعه"
           className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-700/40 bg-slate-900/50 text-slate-300 opacity-35 backdrop-blur-sm transition-opacity hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
         >
           <LayoutGrid className="h-4 w-4" aria-hidden="true" />
@@ -885,6 +1383,23 @@ export function AutoKioskScreen({
             />
           )}
         </div>
+
+        {onToggleFullscreen && (
+          <button
+            type="button"
+            onClick={onToggleFullscreen}
+            aria-label={isFullscreen ? 'خروج از حالت تمام‌صفحه' : 'ورود به حالت تمام‌صفحه'}
+            aria-pressed={isFullscreen}
+            title={isFullscreen ? 'خروج از تمام‌صفحه' : 'تمام‌صفحه (Fullscreen)'}
+            className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-700/40 bg-slate-900/50 text-slate-300 opacity-35 backdrop-blur-sm transition-opacity hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+          >
+            {isFullscreen ? (
+              <Minimize2 className="h-4 w-4" aria-hidden="true" />
+            ) : (
+              <Maximize2 className="h-4 w-4" aria-hidden="true" />
+            )}
+          </button>
+        )}
       </div>
 
       {/* Prominent "نیاز به کمک" Button for Elderly / Low-Literacy Visitors (Camera / Card / Retry stages) */}
@@ -900,6 +1415,70 @@ export function AutoKioskScreen({
           <HandHelping className="h-7 w-7 shrink-0" aria-hidden="true" />
           <span>نیاز به کمک</span>
         </button>
+      )}
+
+      {/* =====================================================================
+          FAST_2 STANDBY SCREEN: SINGLE GIANT "دریافت شماره" BUTTON
+          ===================================================================== */}
+      {stage === 'fast_button_ready' && (
+        <div className="relative flex h-full w-full flex-col items-center justify-between bg-[#060B18] px-6 py-8 text-center sm:px-10">
+          <div className="flex flex-col items-center">
+            <div className="flex items-center gap-3">
+              <img
+                src={EMBLEM_URL}
+                alt="نشان دادبان"
+                referrerPolicy="no-referrer"
+                className="h-12 w-12 rounded-xl border border-amber-400/35 object-cover shadow-lg"
+              />
+              <div className="text-right">
+                <div className="text-base font-extrabold text-white sm:text-lg">
+                  {branchTitle}
+                </div>
+                <div className="text-xs font-medium text-slate-400 tabular-nums">
+                  گیت شماره {toPersianNumbers(config.gateNumber)} · تردد سریع ۲
+                </div>
+              </div>
+            </div>
+
+            <div
+              className={`mt-5 inline-flex items-center gap-2 rounded-full border px-5 py-1.5 text-sm font-extrabold ${trafficLight.badgeClass}`}
+            >
+              <span className={`h-3 w-3 rounded-full ${trafficLight.dotClass}`} />
+              <span>{trafficLight.label}</span>
+            </div>
+          </div>
+
+          {/* Primary Center Touch Target */}
+          <div className="flex w-full max-w-xl flex-col items-center gap-6">
+            <div className="space-y-2">
+              <h1 className="text-3xl font-black leading-tight text-white sm:text-5xl [text-wrap:balance]">
+                برای ورود، دکمه زیر را لمس کنید
+              </h1>
+              <p className="text-base font-medium text-slate-300 sm:text-lg">
+                برگه نوبت چاپ شده و درب گیت بلافاصله باز می‌شود
+              </p>
+            </div>
+
+            <button
+              type="button"
+              disabled={fastSubmitting}
+              onClick={handleFast2TicketClick}
+              className="flex min-h-[144px] w-full max-w-md items-center justify-center gap-5 rounded-3xl border-2 border-emerald-300/80 bg-emerald-500 px-8 py-6 text-4xl font-black text-slate-950 shadow-[0_20px_60px_rgba(16,185,129,0.35)] transition-transform hover:bg-emerald-400 active:scale-[0.97] disabled:opacity-70 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-emerald-300 sm:text-5xl"
+            >
+              {fastSubmitting ? (
+                <Loader2 className="h-12 w-12 shrink-0 animate-spin" aria-hidden="true" />
+              ) : (
+                <Ticket className="h-12 w-12 shrink-0" aria-hidden="true" />
+              )}
+              <span>{fastSubmitting ? 'در حال صدور نوبت...' : 'دریافت شماره'}</span>
+            </button>
+          </div>
+
+          <div className="inline-flex items-center gap-2.5 rounded-full border border-slate-800 bg-slate-900/85 px-5 py-2 text-sm font-semibold text-emerald-200">
+            <Volume2 className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+            <span>{activeVoiceCaption}</span>
+          </div>
+        </div>
       )}
 
       {/* =====================================================================
@@ -955,8 +1534,12 @@ export function AutoKioskScreen({
             </h1>
             <p className="mt-1.5 text-base font-semibold text-amber-200/95">
               {stage === 'capturing_face'
-                ? 'در حال ثبت تصویر باکیفیت...'
-                : 'در صورت فاصله، کمی نزدیک‌تر بیایید'}
+                ? activeTrafficMode === 'fast_1'
+                  ? 'در حال ثبت تصویر و صدور فوری نوبت...'
+                  : 'در حال ثبت تصویر باکیفیت...'
+                : activeTrafficMode === 'fast_1'
+                  ? 'تردد سریع ۱ · نیاز به کارت ملی نیست'
+                  : 'در صورت فاصله، کمی نزدیک‌تر بیایید'}
             </p>
           </div>
 
@@ -1060,7 +1643,7 @@ export function AutoKioskScreen({
       )}
 
       {/* =====================================================================
-          STAGE 3: BIOMETRIC MATCHING + 4-WAY AUTO-ROTATION REASSURANCE
+          STAGE 3: BIOMETRIC MATCHING / FAST_1 TRAFFIC ENTRY
           ===================================================================== */}
       {stage === 'verifying' && (
         <div className="flex h-full w-full flex-col items-center justify-center bg-[#060B18] px-8 text-center">
@@ -1075,11 +1658,14 @@ export function AutoKioskScreen({
             <Loader2 className="h-14 w-14 animate-spin text-amber-400" aria-hidden="true" />
           </div>
           <h1 className="mt-7 text-3xl font-extrabold text-white sm:text-4xl">
-            در حال تطبیق تصویر چهره با کارت ملی
+            {activeTrafficMode === 'fast_1'
+              ? 'در حال ثبت عکس مراجع و صدور فوری نوبت'
+              : 'در حال تطبیق تصویر چهره با کارت ملی'}
           </h1>
           <p className="mt-3 text-lg font-medium text-slate-300">
-            لطفاً کمی صبر کنید · زاویه کارت به‌صورت خودکار اصلاح می‌شود (
-            {toPersianNumbers(normalizedCardDeg)}°)
+            {activeTrafficMode === 'fast_1'
+              ? 'تردد سریع ۱ · برگه نوبت چاپ شده و درب باز می‌شود'
+              : `لطفاً کمی صبر کنید · زاویه کارت به‌صورت خودکار اصلاح می‌شود (${toPersianNumbers(normalizedCardDeg)}°)`}
           </p>
         </div>
       )}
@@ -1091,7 +1677,7 @@ export function AutoKioskScreen({
       {stage === 'select_branch' && variant === 'branch' && (
         <div className="flex h-full w-full flex-col justify-between bg-[#060B18] px-6 py-5 sm:px-10 sm:py-6">
           {/* Header with Traffic-Light Green Banner + Prominent Help Button */}
-          <div className="flex items-center justify-between gap-4 border-b border-slate-800/80 pb-4 pl-36">
+          <div className="flex items-center justify-between gap-4 border-b border-slate-800/80 pb-4 pl-48">
             <div className="flex items-center gap-3.5">
               <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border-2 border-emerald-400/50 bg-emerald-500/20">
                 <CheckCircle2 className="h-7 w-7 text-emerald-400" aria-hidden="true" />
@@ -1196,7 +1782,7 @@ export function AutoKioskScreen({
                     <div className="mt-2.5 flex items-center justify-between text-xs text-slate-300 tabular-nums">
                       <span className="inline-flex items-center gap-1.5">
                         <MapPin className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
-                        {branch.building} · {branch.floor} · اتاق {toPersianNumbers(branch.roomRange)}
+                        {branch.building} · {branch.floor} · {formatRoomLabel(branch.roomRange)}
                       </span>
                       <span className="font-bold text-emerald-400">
                         {toPersianNumbers(branch.waitMinutes)} دقیقه
@@ -1256,10 +1842,14 @@ export function AutoKioskScreen({
       )}
 
       {/* =====================================================================
-          STAGE 5: GREEN GATE OPENED + COLOR/NUMBERED 60MM RECEIPT PRINTOUT
+          STAGE 5: VERIFIED GATE RESULT (DISTINGUISHES OPENED VS RELAY_FAILED + PRINT ISOLATION)
           ===================================================================== */}
       {stage === 'gate_open' && (
-        <div className="flex h-full w-full items-center justify-center bg-[#04120E] px-6 py-8 sm:px-12">
+        <div
+          className={`flex h-full w-full items-center justify-center px-6 py-8 sm:px-12 ${
+            gateRelayFailed ? 'bg-[#1A1104]' : 'bg-[#04120E]'
+          }`}
+        >
           <div className="flex w-full max-w-5xl flex-col items-center justify-center gap-10 lg:flex-row lg:gap-16">
             <div className="flex flex-col items-center text-center">
               <div
@@ -1269,21 +1859,58 @@ export function AutoKioskScreen({
                 <span>{trafficLight.label}</span>
               </div>
 
-              <div className="flex h-24 w-24 items-center justify-center rounded-full border-2 border-emerald-400/60 bg-emerald-500/20 shadow-[0_0_70px_rgba(16,185,129,0.3)]">
-                <DoorOpen className="h-12 w-12 text-emerald-400" aria-hidden="true" />
-              </div>
+              {gateRelayFailed ? (
+                <>
+                  <div className="flex h-24 w-24 items-center justify-center rounded-full border-2 border-amber-400/70 bg-amber-500/20 shadow-[0_0_70px_rgba(245,158,11,0.3)]">
+                    <ShieldAlert className="h-12 w-12 text-amber-300" aria-hidden="true" />
+                  </div>
 
-              <h1 className="mt-5 text-3xl font-black text-emerald-300 sm:text-5xl">
-                درب باز شد · لطفاً عبور کنید
-              </h1>
+                  <h1 className="mt-5 text-3xl font-black text-amber-300 sm:text-5xl">
+                    هویت تائید شد — اما گیت باز نشد!
+                  </h1>
 
-              <p className="mt-2.5 text-lg font-bold text-emerald-100">
-                برگه نوبت چاپ‌شده را از دستگاه بردارید
-              </p>
+                  <p className="mt-2.5 max-w-xl text-lg font-bold text-amber-100">
+                    {gateRelayError || 'نوبت شما ثبت شد؛ همکار ما برای بازگشایی درب در راه است'}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div className="flex h-24 w-24 items-center justify-center rounded-full border-2 border-emerald-400/60 bg-emerald-500/20 shadow-[0_0_70px_rgba(16,185,129,0.3)]">
+                    <DoorOpen className="h-12 w-12 text-emerald-400" aria-hidden="true" />
+                  </div>
+
+                  <h1 className="mt-5 text-3xl font-black text-emerald-300 sm:text-5xl">
+                    درب باز شد · لطفاً عبور کنید
+                  </h1>
+
+                  <p className="mt-2.5 text-lg font-bold text-emerald-100">
+                    {printWarning
+                      ? 'شماره نوبت روی صفحه ثبت شد — لطفاً عبور کنید'
+                      : 'برگه نوبت چاپ‌شده را از دستگاه بردارید'}
+                  </p>
+                </>
+              )}
 
               {verifyData?.ticketNumber && (
-                <div className="mt-4 text-4xl font-black tracking-wide text-white tabular-nums sm:text-5xl">
-                  نوبت شما : {toPersianNumbers(verifyData.ticketNumber)}
+                <div className="mt-4 flex flex-col items-center gap-1">
+                  <div className="text-4xl font-black tracking-wide text-white tabular-nums sm:text-5xl">
+                    نوبت شما : {toPersianNumbers(verifyData.ticketNumber)}
+                  </div>
+                  {(verifyData.trackingCode || (verifyData.trafficMode && verifyData.trafficMode !== 'normal')) && (
+                    <div className="mt-1 flex flex-wrap items-center justify-center gap-2 text-xs font-semibold text-emerald-200/90">
+                      {verifyData.trafficMode && (
+                        <span>{getTrafficModeLabel(verifyData.trafficMode)}</span>
+                      )}
+                      {verifyData.trackingCode && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono" dir="ltr">
+                            {verifyData.trackingCode}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1309,9 +1936,7 @@ export function AutoKioskScreen({
                     {[
                       selectedRecord.building,
                       selectedRecord.floor,
-                      selectedRecord.roomNumber
-                        ? `اتاق ${toPersianNumbers(selectedRecord.roomNumber)}`
-                        : '',
+                      formatRoomLabel(selectedRecord.roomNumber),
                     ]
                       .filter(Boolean)
                       .join(' · ')}
@@ -1327,10 +1952,20 @@ export function AutoKioskScreen({
 
             {activeTicketReceipt && (
               <div className="flex shrink-0 flex-col items-center">
-                <div className="mb-2.5 flex items-center gap-2 text-xs font-semibold text-emerald-300/90">
-                  <Printer className="h-4 w-4" aria-hidden="true" />
-                  <span>قبض نوبت چاپ‌شده ({config.printerName})</span>
-                </div>
+                {printWarning ? (
+                  <div
+                    role="status"
+                    className="mb-3 flex max-w-[270px] items-center gap-2 rounded-xl border border-amber-400/50 bg-amber-500/15 px-3 py-2 text-right text-xs font-bold text-amber-200"
+                  >
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
+                    <span>{printWarning}</span>
+                  </div>
+                ) : (
+                  <div className="mb-2.5 flex items-center gap-2 text-xs font-semibold text-emerald-300/90">
+                    <Printer className="h-4 w-4" aria-hidden="true" />
+                    <span>قبض نوبت چاپ‌شده ({config.printerName})</span>
+                  </div>
+                )}
                 <ThermalReceipt
                   receipt={activeTicketReceipt}
                   showPrintButton={false}
@@ -1382,17 +2017,23 @@ export function AutoKioskScreen({
             </div>
 
             <h2 className="mt-6 text-3xl font-black text-white">
-              راهنما و نگهبان در حال آمدن است
+              {guardHelpModal.reason === 'relay_failure'
+                ? 'هویت تائید شد · راهنما در حال بازگشایی گیت است'
+                : 'راهنما و نگهبان در حال آمدن است'}
             </h2>
             <p className="mt-3 text-xl font-bold text-amber-200">
-              لطفاً همین جا منتظر بمانید تا همکار ما شما را راهنمایی کند
+              {guardHelpModal.reason === 'relay_failure'
+                ? 'نوبت شما ثبت شد، اما درب گیت به‌صورت خودکار باز نشد — لطفاً همین جا منتظر بمانید'
+                : 'لطفاً همین جا منتظر بمانید تا همکار ما شما را راهنمایی کند'}
             </p>
             <p className="mt-2 text-sm text-slate-400">
-              {guardHelpModal.reason === 'consecutive_failures'
-                ? 'به دلیل دو بار خطای پیاپی، پیام کمک به‌صورت خودکار به باجه نگهبانی ارسال شد.'
-                : guardHelpModal.reason === 'timeout'
-                  ? 'به دلیل مکث طولانی، درخواست راهنما به‌صورت خودکار به نگهبانی ارسال شد.'
-                  : 'درخواست شما از طریق سیستم مرکزی به نگهبان و اپراتور باجه ارسال شد.'}
+              {guardHelpModal.reason === 'relay_failure'
+                ? 'عدم پاسخ رله گیت بلافاصله به باجه نگهبانی اعلام شد تا درب بازگشایی شود.'
+                : guardHelpModal.reason === 'consecutive_failures'
+                  ? 'به دلیل دو بار خطای پیاپی، پیام کمک به‌صورت خودکار به باجه نگهبانی ارسال شد.'
+                  : guardHelpModal.reason === 'timeout'
+                    ? 'به دلیل مکث طولانی، درخواست راهنما به‌صورت خودکار به نگهبانی ارسال شد.'
+                    : 'درخواست شما از طریق سیستم مرکزی به نگهبان و اپراتور باجه ارسال شد.'}
             </p>
 
             <button
@@ -1411,20 +2052,20 @@ export function AutoKioskScreen({
       )}
 
       {/* =====================================================================
-          DISCREET OPERATOR MODE SWITCHER MODAL (ONLY WHEN TAPPED IN CORNER)
+          OPERATIONAL MODE SWITCHER MODAL (TRAFFIC MODE & VISIT DESTINATION)
           ===================================================================== */}
       {operatorMenuOpen && (
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="تغییر حالت صفحه کیوسک"
+          aria-label="انتخاب نوع تردد و محل مراجعه"
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-6 backdrop-blur-sm"
         >
           <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-[#0F172A] p-6 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 pb-4">
               <div className="flex items-center gap-2.5 text-base font-bold text-slate-100">
                 <Settings2 className="h-5 w-5 text-amber-400" aria-hidden="true" />
-                <span>انتخاب صفحه کیوسک و پنل مدیریت</span>
+                <span>انتخاب نوع تردد و محل مراجعه</span>
               </div>
               <button
                 type="button"
@@ -1437,13 +2078,81 @@ export function AutoKioskScreen({
             </div>
 
             <div className="mt-5 space-y-3">
+              {/* 3-State Traffic Mode Switcher (Normal / Fast_1 / Fast_2) */}
+              <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-200">
+                    نوع تردد کیوسک (TrafficMode)
+                  </span>
+                  <span className="font-mono text-[11px] text-amber-400" dir="ltr">
+                    {activeTrafficMode}
+                  </span>
+                </div>
+                <div className="mt-2.5 grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: 'normal', title: 'معمولی', desc: 'چهره + کارت' },
+                      { id: 'fast_1', title: 'سریع ۱', desc: 'فقط عکس چهره' },
+                      { id: 'fast_2', title: 'سریع ۲', desc: 'دکمه شماره' },
+                    ] as const
+                  ).map((modeOpt) => {
+                    const selected = activeTrafficMode === modeOpt.id;
+                    return (
+                      <button
+                        key={modeOpt.id}
+                        type="button"
+                        onClick={() => {
+                          setTrafficModeConfig(
+                            getTrafficModeDefaults(modeOpt.id, config.gateNumber)
+                          );
+                          onUpdateConfig?.({
+                            trafficMode: modeOpt.id,
+                            syncTrafficModeFromServer: false,
+                          });
+                          onLog(
+                            'INFO',
+                            `حالت تردد کیوسک تغییر یافت: ${getTrafficModeLabel(modeOpt.id)}`
+                          );
+                          setOperatorMenuOpen(false);
+                        }}
+                        className={`rounded-lg border px-2.5 py-2 text-center transition-colors ${
+                          selected
+                            ? 'border-amber-400 bg-amber-500/15 text-amber-300'
+                            : 'border-slate-800 bg-slate-900 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="text-xs font-bold">{modeOpt.title}</div>
+                        <div className="mt-0.5 text-[10px] text-slate-400">{modeOpt.desc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+                <label className="mt-2.5 flex cursor-pointer items-center gap-2 text-[11px] text-slate-400">
+                  <input
+                    type="checkbox"
+                    checked={config.syncTrafficModeFromServer !== false}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      onUpdateConfig?.({ syncTrafficModeFromServer: checked });
+                      if (checked && config.executionMode === 'live') {
+                        void fetchKioskTrafficMode(config).then((r) => {
+                          if (r.ok) setTrafficModeConfig(r.data);
+                        });
+                      }
+                    }}
+                    className="h-3.5 w-3.5 accent-amber-500"
+                  />
+                  <span>دریافت دوره‌ای از سرور (GET /api/Kiosk/TrafficMode)</span>
+                </label>
+              </div>
+
               <button
                 type="button"
                 onClick={() => {
                   setOperatorMenuOpen(false);
                   onNavigate('kiosk_express');
                 }}
-                className={`flex w-full items-center justify-between rounded-xl border px-4 py-4 text-right transition-colors ${
+                className={`flex w-full items-center justify-between rounded-xl border px-4 py-3.5 text-right transition-colors ${
                   variant === 'express'
                     ? 'border-amber-400/70 bg-amber-500/12 text-amber-300'
                     : 'border-slate-800 bg-slate-950/80 text-slate-200 hover:border-slate-700'
@@ -1451,10 +2160,10 @@ export function AutoKioskScreen({
               >
                 <div>
                   <div className="text-sm font-bold">
-                    صفحه ۱ — کیوسک تردد سریع (تمام‌صفحه خودکار)
+                    ورود سریع — بدون انتخاب محل مراجعه
                   </div>
                   <div className="mt-1 text-xs text-slate-400">
-                    ضبط خودکار چهره ← کارت ملی در محفظه زیر مانیتور ← تطبیق و بازگشایی درب
+                    مطابق نوع تردد فعال: معمولی / سریع ۱ / سریع ۲
                   </div>
                 </div>
                 <span className="font-mono text-[11px] text-slate-400" dir="ltr">
@@ -1468,7 +2177,7 @@ export function AutoKioskScreen({
                   setOperatorMenuOpen(false);
                   onNavigate('kiosk_branch');
                 }}
-                className={`flex w-full items-center justify-between rounded-xl border px-4 py-4 text-right transition-colors ${
+                className={`flex w-full items-center justify-between rounded-xl border px-4 py-3.5 text-right transition-colors ${
                   variant === 'branch'
                     ? 'border-amber-400/70 bg-amber-500/12 text-amber-300'
                     : 'border-slate-800 bg-slate-950/80 text-slate-200 hover:border-slate-700'
@@ -1476,125 +2185,16 @@ export function AutoKioskScreen({
               >
                 <div>
                   <div className="text-sm font-bold">
-                    صفحه ۲ — کیوسک با انتخاب مرکز مراجعه (تمام‌صفحه لمسی)
+                    ورود با انتخاب محل مراجعه (شعبه / واحد)
                   </div>
                   <div className="mt-1 text-xs text-slate-400">
-                    احراز هویت خودکار ← انتخاب لمسی شعبه/مرکز ← ثبت در صف و بازگشایی درب
+                    احراز هویت ← انتخاب لمسی شعبه/مرکز ← صدور فیش و بازگشایی درب
                   </div>
                 </div>
                 <span className="font-mono text-[11px] text-slate-400" dir="ltr">
                   #kiosk-branch
                 </span>
               </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setOperatorMenuOpen(false);
-                  setPreviewSampleType(variant);
-                  setReceiptPreviewOpen(true);
-                }}
-                className="flex w-full items-center justify-between rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-right text-xs font-bold text-emerald-300 hover:bg-emerald-500/20"
-              >
-                <span className="inline-flex items-center gap-2">
-                  <Printer className="h-4 w-4" aria-hidden="true" />
-                  <span>پیش‌نمایش پرینت قبض شماره مراجعه‌کننده (۶۰ میلی‌متر · POS80)</span>
-                </span>
-              </button>
-
-              <div className="grid grid-cols-2 gap-3 pt-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOperatorMenuOpen(false);
-                    onNavigate('diagnostics');
-                  }}
-                  className="rounded-xl border border-slate-800 bg-slate-900 px-4 py-3 text-xs font-semibold text-slate-200 hover:border-amber-500/40"
-                >
-                  عیب‌یابی و تست API
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOperatorMenuOpen(false);
-                    onNavigate('settings');
-                  }}
-                  className="rounded-xl border border-slate-800 bg-slate-900 px-4 py-3 text-xs font-semibold text-slate-200 hover:border-amber-500/40"
-                >
-                  تنظیمات پیشرفته و دوربین
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* =====================================================================
-          DEDICATED 60MM POS80 TICKET PRINT PREVIEW MODAL
-          ===================================================================== */}
-      {receiptPreviewOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="پیش‌نمایش پرینت قبض شماره مراجعه‌کننده"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 p-6 backdrop-blur-sm"
-        >
-          <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-[#0F172A] p-6 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-4">
-              <div className="flex items-center gap-2 text-sm font-bold text-slate-100">
-                <Printer className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-                <span>نمای پرینت قبض شماره مراجعه‌کننده (POS80)</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setReceiptPreviewOpen(false)}
-                aria-label="بستن پیش‌نمایش"
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-              >
-                <X className="h-5 w-5" aria-hidden="true" />
-              </button>
-            </div>
-
-            <div className="mt-4 flex justify-center">
-              <div
-                role="group"
-                aria-label="نوع نمونه قبض"
-                className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-1 text-xs"
-              >
-                <button
-                  type="button"
-                  onClick={() => setPreviewSampleType('express')}
-                  className={`rounded-md px-3 py-1.5 font-medium ${
-                    previewSampleType === 'express'
-                      ? 'bg-slate-800 text-amber-400'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  قبض تردد سریع
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPreviewSampleType('branch')}
-                  className={`rounded-md px-3 py-1.5 font-medium ${
-                    previewSampleType === 'branch'
-                      ? 'bg-slate-800 text-amber-400'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  قبض با مرکز مراجعه
-                </button>
-              </div>
-            </div>
-
-            <div className="mt-5">
-              <ThermalReceipt
-                receipt={sampleReceiptForModal}
-                showPrinterSlot
-                onPrint={() => {
-                  onLog('INFO', `چاپ نمونه قبض نوبت ${sampleReceiptForModal.ticketNumber} ارسال شد.`);
-                  window.print();
-                }}
-              />
             </div>
           </div>
         </div>

@@ -1,14 +1,11 @@
 export type KioskScreenVariant = 'express' | 'branch';
 
-export type ActiveView =
-  | 'kiosk_express'
-  | 'kiosk_branch'
-  | 'kiosk'
-  | 'setup'
-  | 'diagnostics'
-  | 'settings';
+export type KioskTrafficMode = 'normal' | 'fast_1' | 'fast_2';
+
+export type ActiveView = 'kiosk_express' | 'kiosk_branch';
 
 export type AutoKioskStage =
+  | 'fast_button_ready'
   | 'detecting_face'
   | 'capturing_face'
   | 'awaiting_card'
@@ -26,11 +23,25 @@ export type SimulationOutcome =
   | 'liveness_fail'
   | 'mismatch_fail'
   | 'invalid_json'
-  | 'network_error';
+  | 'network_error'
+  | 'relay_fail'
+  | 'printer_fail';
 
 export type MadrakType = 'Background' | 'Cart' | 'Doc' | 'Unknown';
 
 export type SignalConnectionState = 'connected' | 'reconnecting' | 'disconnected';
+
+export type SpoolerStatus = 'running' | 'restarted' | 'stopped' | 'error';
+
+export interface SpoolerCheckResult {
+  status: SpoolerStatus;
+  serviceName: string;
+  detail: string;
+  checkedAt: string;
+  alertSent?: boolean;
+}
+
+export type GateRelayState = 'idle' | 'opening' | 'opened' | 'failed';
 
 export type KioskStage =
   | 'ready'
@@ -129,6 +140,49 @@ export interface KioskPublicConfig {
 }
 
 /**
+ * Response from GET /api/Kiosk/TrafficMode?gateNumber=1
+ */
+export interface KioskTrafficModeConfig {
+  gateNumber: number;
+  kioskTrafficMode: KioskTrafficMode;
+  modeCode: number;
+  requiresIdCard: boolean;
+  requiresFaceCapture: boolean;
+  requiresFaceCompare: boolean;
+  printsTurnTicket: boolean;
+  opensGateImmediately: boolean;
+}
+
+/**
+ * Request payload for POST /api/Kiosk/TrafficEntry
+ */
+export interface KioskTrafficEntryPayload {
+  gateNumber: number;
+  deviceId: string;
+  trafficMode: Exclude<KioskTrafficMode, 'normal'>;
+  faceImageBase64?: string;
+  faceFrameAddr?: string;
+  livenessScore?: number;
+}
+
+/**
+ * Response JSON from POST /api/Kiosk/TrafficEntry
+ */
+export interface KioskTrafficEntryResponse {
+  ok: boolean;
+  entryId: number;
+  turnNumber: number;
+  trackingCode: string;
+  trafficMode: KioskTrafficMode;
+  shouldPrintTicket: boolean;
+  shouldOpenGate: boolean;
+  relayIp?: string;
+  relayNum?: number;
+  printedAt?: string;
+  message?: string;
+}
+
+/**
  * Companion item sent in POST /api/Kiosk/PreRegister and PUT /api/Kiosk/Queue/{turnOrRecordId}
  */
 export interface KioskCompanion {
@@ -171,6 +225,7 @@ export interface KioskQueueRecord {
   companions: KioskCompanion[];
   createdAt: string;
   updatedAt?: string;
+  trafficMode?: KioskTrafficMode;
 }
 
 export interface KioskVerifyApiResponse {
@@ -211,6 +266,8 @@ export interface GateConfig {
   printerName: string;
   executionMode: ExecutionMode;
   simulationOutcome: SimulationOutcome;
+  trafficMode?: KioskTrafficMode;
+  syncTrafficModeFromServer?: boolean;
 }
 
 export interface FaceRect {
@@ -241,6 +298,11 @@ export interface VerificationResult {
   minCompareScore?: number;
   gateOpened?: boolean;
   queueRecord?: KioskQueueRecord;
+  trafficMode?: KioskTrafficMode;
+  trackingCode?: string;
+  relayIp?: string;
+  relayNum?: number;
+  printedAt?: string;
 }
 
 export interface BranchVisualMeta {
@@ -257,6 +319,8 @@ export interface ReceiptRecord {
   ticketNumber: string;
   entryId?: number;
   queueRecordId?: string;
+  trackingCode?: string;
+  trafficMode?: KioskTrafficMode;
   jalaliDate: string;
   timeStr: string;
   branchName: string;

@@ -84,6 +84,20 @@ export function ThermalReceipt({
             {toPersianNumbers(receipt.ticketNumber)}
           </div>
 
+          {receipt.trackingCode && (
+            <div className="mt-1 font-mono text-[11px] font-bold text-slate-700 tabular-nums" dir="ltr">
+              {receipt.trackingCode}
+            </div>
+          )}
+
+          {(receipt.trafficMode === 'fast_1' || receipt.trafficMode === 'fast_2') && (
+            <div className="mx-auto mt-1.5 inline-block rounded border border-slate-400 bg-white px-2 py-0.5 text-[10px] font-extrabold text-slate-900">
+              {receipt.trafficMode === 'fast_1'
+                ? 'تردد سریع ۱ · فقط عکس چهره'
+                : 'تردد سریع ۲ · دریافت شماره'}
+            </div>
+          )}
+
           {(receipt.departmentName ||
             receipt.visitorName ||
             (receipt.companionsCount ?? 0) > 0) && (
