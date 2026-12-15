@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Component, useCallback, useEffect, useMemo, useState } from 'react';
+import type { ErrorInfo, ReactNode } from 'react';
 import { AutoKioskScreen } from './components/AutoKioskScreen';
 import {
   DEFAULT_CONFIG,
@@ -22,6 +23,35 @@ import {
 } from './utils/kioskDisplay';
 
 const CONFIG_STORAGE_KEY = 'dadban_gate_config_v1';
+const CAMERA_CALIBRATION_STORAGE_KEY = 'dadban_camera_calibration_v1';
+
+interface CameraCalibrationOverrides {
+  faceCameraRotation?: number;
+  madrakCameraRotationCart?: number;
+  swapDualCameras?: boolean;
+}
+
+function loadCameraCalibrationOverrides(): CameraCalibrationOverrides {
+  try {
+    const raw = window.localStorage.getItem(CAMERA_CALIBRATION_STORAGE_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as CameraCalibrationOverrides;
+  } catch {
+    return {};
+  }
+}
+
+function saveCameraCalibrationOverrides(partial: CameraCalibrationOverrides) {
+  try {
+    const current = loadCameraCalibrationOverrides();
+    window.localStorage.setItem(
+      CAMERA_CALIBRATION_STORAGE_KEY,
+      JSON.stringify({ ...current, ...partial })
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 function loadSavedConfig(): GateConfig {
   try {
@@ -31,6 +61,83 @@ function loadSavedConfig(): GateConfig {
     return { ...DEFAULT_CONFIG, ...parsed };
   } catch {
     return DEFAULT_CONFIG;
+  }
+}
+
+interface KioskErrorBoundaryProps {
+  children: ReactNode;
+}
+
+interface KioskErrorBoundaryState {
+  hasError: boolean;
+  recoveryKey: number;
+}
+
+class KioskErrorBoundary extends Component<
+  KioskErrorBoundaryProps,
+  KioskErrorBoundaryState
+> {
+  private recoveryTimer: number | null = null;
+
+  constructor(props: KioskErrorBoundaryProps) {
+    super(props);
+    this.state = { hasError: false, recoveryKey: 0 };
+  }
+
+  static getDerivedStateFromError(): Partial<KioskErrorBoundaryState> {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('Dadban Kiosk render recovered:', error.message, info.componentStack);
+    if (this.recoveryTimer !== null) {
+      window.clearTimeout(this.recoveryTimer);
+    }
+    this.recoveryTimer = window.setTimeout(() => {
+      this.recoveryTimer = null;
+      this.setState((prev) => ({ hasError: false, recoveryKey: prev.recoveryKey + 1 }));
+    }, 2200);
+  }
+
+  componentWillUnmount() {
+    if (this.recoveryTimer !== null) {
+      window.clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = null;
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          dir="rtl"
+          className="flex h-dvh w-screen flex-col items-center justify-center bg-[#050914] px-6 text-center text-slate-100"
+        >
+          <div className="max-w-md rounded-2xl border border-amber-400/50 bg-[#0F172A] p-8 shadow-2xl">
+            <h1 className="text-2xl font-black text-amber-300">
+              در حال بازیابی خودکار صفحه کیوسک...
+            </h1>
+            <p className="mt-3 text-sm text-slate-300">
+              لطفاً لحظه‌ای صبر کنید؛ صفحه به‌صورت خودکار مجدداً آماده می‌شود.
+            </p>
+            <button
+              type="button"
+              onClick={() =>
+                this.setState((prev) => ({
+                  hasError: false,
+                  recoveryKey: prev.recoveryKey + 1,
+                }))
+              }
+              className="mt-6 rounded-xl bg-emerald-500 px-6 py-3 text-base font-black text-slate-950 transition-colors hover:bg-emerald-400"
+            >
+              شروع مجدد
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    return <div key={this.state.recoveryKey}>{this.props.children}</div>;
   }
 }
 
@@ -46,7 +153,10 @@ export default function App() {
   const [config, setConfig] = useState<GateConfig>(() => {
     const viteEnvGate = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_GATE_NUMBER?.trim();
     const envBase = viteEnvGate ? { ...loadSavedConfig(), gateNumber: viteEnvGate } : loadSavedConfig();
-    return mergeWindowsRuntimeOverrides(envBase, null, launchOpts);
+    return {
+      ...mergeWindowsRuntimeOverrides(envBase, null, launchOpts),
+      ...loadCameraCalibrationOverrides(),
+    };
   });
   const [signalState, setSignalState] = useState<SignalConnectionState>('connected');
   const [isFullscreen, setIsFullscreen] = useState<boolean>(() => isCurrentlyFullscreen());
@@ -77,6 +187,7 @@ export default function App() {
   }, [launchOpts.kioskMode, launchOpts.fullscreenRequested]);
 
   // Apply optional Windows Service runtime config (windows/kiosk-service.config.json)
+  // while preserving technician's runtime camera calibration overrides saved on this terminal.
   useEffect(() => {
     let active = true;
     fetch('/api/system/runtime-config')
@@ -84,7 +195,10 @@ export default function App() {
       .then((payload: { configured?: boolean; config?: RuntimeServiceOverrides | null } | null) => {
         if (!active || !payload?.configured || !payload.config) return;
         const serviceCfg = payload.config;
-        setConfig((prev) => mergeWindowsRuntimeOverrides(prev, serviceCfg, launchOpts));
+        setConfig((prev) => ({
+          ...mergeWindowsRuntimeOverrides(prev, serviceCfg, launchOpts),
+          ...loadCameraCalibrationOverrides(),
+        }));
         if (!launchOpts.entryMode && !window.location.hash && serviceCfg.entryMode) {
           setActiveView(serviceCfg.entryMode === 'branch' ? 'kiosk_branch' : 'kiosk_express');
         }
@@ -154,6 +268,19 @@ export default function App() {
   }, [config]);
 
   const handleUpdateConfig = useCallback((partial: Partial<GateConfig>) => {
+    const camOverrides: CameraCalibrationOverrides = {};
+    if (partial.faceCameraRotation !== undefined) {
+      camOverrides.faceCameraRotation = partial.faceCameraRotation;
+    }
+    if (partial.madrakCameraRotationCart !== undefined) {
+      camOverrides.madrakCameraRotationCart = partial.madrakCameraRotationCart;
+    }
+    if (partial.swapDualCameras !== undefined) {
+      camOverrides.swapDualCameras = partial.swapDualCameras;
+    }
+    if (Object.keys(camOverrides).length > 0) {
+      saveCameraCalibrationOverrides(camOverrides);
+    }
     setConfig((prev) => ({ ...prev, ...partial }));
   }, []);
 
@@ -162,17 +289,20 @@ export default function App() {
   }, []);
 
   return (
-    <AutoKioskScreen
-      key={activeView}
-      variant={activeView === 'kiosk_branch' ? 'branch' : 'express'}
-      config={config}
-      signalState={signalState}
-      isFullscreen={isFullscreen}
-      onToggleFullscreen={handleToggleFullscreen}
-      onUpdateConfig={handleUpdateConfig}
-      onNavigate={navigateTo}
-      onLog={addLog}
-      onTrace={addTrace}
-    />
+    <KioskErrorBoundary>
+      <AutoKioskScreen
+        key={activeView}
+        variant={activeView === 'kiosk_branch' ? 'branch' : 'express'}
+        config={config}
+        signalState={signalState}
+        onSignalStateChange={setSignalState}
+        isFullscreen={isFullscreen}
+        onToggleFullscreen={handleToggleFullscreen}
+        onUpdateConfig={handleUpdateConfig}
+        onNavigate={navigateTo}
+        onLog={addLog}
+        onTrace={addTrace}
+      />
+    </KioskErrorBoundary>
   );
 }

@@ -1,4 +1,5 @@
 import { execFile } from 'child_process';
+import * as signalR from '@microsoft/signalr';
 import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'fs';
@@ -11,8 +12,10 @@ import {
   parseAppConfigXml,
   parseEnvGateNumber,
   parseEnvRuntimeOverrides,
+  parseSignalRTrafficModeEvent,
 } from './src/core/kioskLogic.ts';
 import type { RuntimeServiceOverrides } from './src/core/kioskLogic.ts';
+import type { KioskTrafficModeConfig } from './src/core/types.ts';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -225,6 +228,10 @@ function buildEffectiveRuntimeConfig(): {
     }
   }
 
+  if (merged.executionMode === 'live' && merged.syncTrafficModeFromServer === undefined) {
+    merged.syncTrafficModeFromServer = true;
+  }
+
   // Priority for gateNumber: .env > kiosk-service.config.json > old App.config
   if (parsedEnv.gateNumber) {
     merged.gateNumber = parsedEnv.gateNumber;
@@ -279,8 +286,291 @@ function testTcpPort(host: string, port: number, timeoutMs = 1500): Promise<{ op
   });
 }
 
+interface SignalRBridgeEntry {
+  key: string;
+  hubUrl: string;
+  gateNumber: string;
+  connection: signalR.HubConnection;
+  clients: Set<express.Response>;
+  status: 'connected' | 'reconnecting' | 'disconnected';
+  lastMode: KioskTrafficModeConfig | null;
+  retryTimer: ReturnType<typeof setTimeout> | null;
+  idleCleanupTimer: ReturnType<typeof setTimeout> | null;
+  retryAttempt: number;
+  loggedOffline: boolean;
+  stopped: boolean;
+}
+
+const signalRBridges = new Map<string, SignalRBridgeEntry>();
+
+function writeSseEvent(res: express.Response, event: string, data: unknown) {
+  try {
+    if (res.writableEnded || res.destroyed) return;
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  } catch {
+    // Ignore closed client socket
+  }
+}
+
+async function invokeRegisterGateInfo(
+  connection: signalR.HubConnection,
+  gateNumber: string
+): Promise<void> {
+  const gateNumInt = Number.parseInt(gateNumber, 10) || 1;
+  const deviceId = os.hostname() || `kiosk-${gateNumInt}`;
+  const attempts: Array<() => Promise<unknown>> = [
+    () => connection.invoke('RegisterGateInfo', gateNumInt),
+    () => connection.invoke('RegisterGateInfo', String(gateNumInt)),
+    () => connection.invoke('RegisterGateInfo', String(gateNumInt), deviceId),
+    () => connection.invoke('RegisterGateInfo', { gateNumber: gateNumInt, deviceId }),
+  ];
+
+  for (const attempt of attempts) {
+    if (connection.state !== signalR.HubConnectionState.Connected) return;
+    try {
+      await attempt();
+      return;
+    } catch {
+      // Try next parameter signature cleanly
+    }
+  }
+}
+
+function getOrCreateSignalRBridge(hubUrl: string, gateNumber: string): SignalRBridgeEntry {
+  const cleanGate = String(Number.parseInt(gateNumber, 10) || 1);
+  const key = `${hubUrl}|${cleanGate}`;
+  const existing = signalRBridges.get(key);
+  if (existing && !existing.stopped) {
+    if (existing.idleCleanupTimer) {
+      clearTimeout(existing.idleCleanupTimer);
+      existing.idleCleanupTimer = null;
+    }
+    return existing;
+  }
+
+  const connection = new signalR.HubConnectionBuilder()
+    .withUrl(hubUrl, {
+      transport:
+        signalR.HttpTransportType.WebSockets | signalR.HttpTransportType.LongPolling,
+    })
+    .withAutomaticReconnect([0, 2000, 5000, 10000])
+    .configureLogging(signalR.LogLevel.None)
+    .build();
+
+  const entry: SignalRBridgeEntry = {
+    key,
+    hubUrl,
+    gateNumber: cleanGate,
+    connection,
+    clients: new Set(),
+    status: 'reconnecting',
+    lastMode: null,
+    retryTimer: null,
+    idleCleanupTimer: null,
+    retryAttempt: 0,
+    loggedOffline: false,
+    stopped: false,
+  };
+
+  const broadcastStatus = (nextStatus: SignalRBridgeEntry['status']) => {
+    entry.status = nextStatus;
+    for (const client of entry.clients) {
+      writeSseEvent(client, 'status', { status: nextStatus, hubUrl, gateNumber: cleanGate });
+    }
+  };
+
+  const handleHubEvent = (eventName: string, args: unknown[]) => {
+    const parsed = parseSignalRTrafficModeEvent(eventName, args, cleanGate);
+    if (!parsed.matched || !parsed.appliesToGate || !parsed.config) return;
+    entry.lastMode = parsed.config;
+    console.log(
+      `[signalr-bridge] ${eventName} -> gate ${cleanGate} switched to ${parsed.config.kioskTrafficMode} (modeCode=${parsed.config.modeCode})`
+    );
+    for (const client of entry.clients) {
+      writeSseEvent(client, 'traffic_mode', {
+        eventName,
+        data: parsed.config,
+      });
+    }
+  };
+
+  connection.on('KIOSK_TRAFFIC_MODE_CHANGED', (...args: unknown[]) =>
+    handleHubEvent('KIOSK_TRAFFIC_MODE_CHANGED', args)
+  );
+  connection.on('TrafficModeChanged', (...args: unknown[]) =>
+    handleHubEvent('TrafficModeChanged', args)
+  );
+  connection.on('SendMessage', (...args: unknown[]) =>
+    handleHubEvent('SendMessage', args)
+  );
+
+  const scheduleStartRetry = () => {
+    if (entry.stopped || entry.clients.size === 0 || entry.retryTimer) return;
+    const backoffDelays = [5000, 10000, 20000, 30000];
+    const delayMs = backoffDelays[Math.min(entry.retryAttempt, backoffDelays.length - 1)];
+    entry.retryAttempt += 1;
+    entry.retryTimer = setTimeout(() => {
+      entry.retryTimer = null;
+      void startHubConnection();
+    }, delayMs);
+  };
+
+  const startHubConnection = async () => {
+    if (entry.stopped || entry.clients.size === 0) return;
+    if (
+      connection.state === signalR.HubConnectionState.Connected ||
+      connection.state === signalR.HubConnectionState.Connecting ||
+      connection.state === signalR.HubConnectionState.Reconnecting
+    ) {
+      return;
+    }
+
+    // Fast TCP pre-check so unreachable LAN hubs do not trigger repeated SignalR negotiation failures
+    try {
+      const parsedUrl = new URL(hubUrl);
+      const port = parsedUrl.port
+        ? Number(parsedUrl.port)
+        : parsedUrl.protocol === 'https:'
+          ? 443
+          : 80;
+      const tcp = await testTcpPort(parsedUrl.hostname, port, 1200);
+      if (entry.stopped || entry.clients.size === 0) return;
+      if (!tcp.open) {
+        if (!entry.loggedOffline) {
+          entry.loggedOffline = true;
+          console.log(
+            `[signalr-bridge] Hub ${hubUrl} is currently unreachable; waiting in background retry mode.`
+          );
+        }
+        broadcastStatus('disconnected');
+        scheduleStartRetry();
+        return;
+      }
+    } catch {
+      broadcastStatus('disconnected');
+      scheduleStartRetry();
+      return;
+    }
+
+    broadcastStatus('reconnecting');
+    try {
+      await connection.start();
+      if (entry.stopped) {
+        await connection.stop().catch(() => {});
+        return;
+      }
+      entry.retryAttempt = 0;
+      entry.loggedOffline = false;
+      broadcastStatus('connected');
+      console.log(`[signalr-bridge] Connected to ${hubUrl} (gate ${cleanGate})`);
+      await invokeRegisterGateInfo(connection, cleanGate);
+    } catch {
+      if (!entry.loggedOffline) {
+        entry.loggedOffline = true;
+        console.log(
+          `[signalr-bridge] SignalR negotiation pending for ${hubUrl}; retrying with backoff.`
+        );
+      }
+      broadcastStatus('disconnected');
+      scheduleStartRetry();
+    }
+  };
+
+  connection.onreconnecting(() => {
+    broadcastStatus('reconnecting');
+  });
+
+  connection.onreconnected(() => {
+    entry.retryAttempt = 0;
+    entry.loggedOffline = false;
+    broadcastStatus('connected');
+    void invokeRegisterGateInfo(connection, cleanGate);
+  });
+
+  connection.onclose(() => {
+    if (!entry.stopped) {
+      broadcastStatus('disconnected');
+      scheduleStartRetry();
+    }
+  });
+
+  signalRBridges.set(key, entry);
+  // Start asynchronously once the first SSE client attaches
+  queueMicrotask(() => {
+    void startHubConnection();
+  });
+  return entry;
+}
+
+function stopAllSignalRBridges() {
+  for (const entry of signalRBridges.values()) {
+    entry.stopped = true;
+    if (entry.retryTimer) clearTimeout(entry.retryTimer);
+    if (entry.idleCleanupTimer) clearTimeout(entry.idleCleanupTimer);
+    void entry.connection.stop().catch(() => {});
+  }
+  signalRBridges.clear();
+}
+
 async function createServer() {
   const app = express();
+
+  // Real-time SignalR (/message) -> SSE bridge for instant KIOSK_TRAFFIC_MODE_CHANGED pushes (zero CORS issues)
+  app.get('/api/kiosk/signalr/stream', (req, res) => {
+    const hubUrl = String(req.query.hubUrl || '').trim();
+    const gateNumber = String(req.query.gateNumber || '1').trim() || '1';
+    if (!hubUrl || !isValidHttpUrl(hubUrl)) {
+      res.status(400).json({ ok: false, error: 'آدرس هاب SignalR نامعتبر است' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const bridge = getOrCreateSignalRBridge(hubUrl, gateNumber);
+    bridge.clients.add(res);
+
+    writeSseEvent(res, 'status', {
+      status: bridge.status,
+      hubUrl: bridge.hubUrl,
+      gateNumber: bridge.gateNumber,
+    });
+    if (bridge.lastMode) {
+      writeSseEvent(res, 'traffic_mode', {
+        eventName: 'CACHED',
+        data: bridge.lastMode,
+      });
+    }
+
+    const heartbeat = setInterval(() => {
+      try {
+        if (!res.writableEnded && !res.destroyed) {
+          res.write(': ping\n\n');
+        }
+      } catch {
+        // Ignore broken pipe
+      }
+    }, 20000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      bridge.clients.delete(res);
+      if (bridge.clients.size === 0 && !bridge.idleCleanupTimer) {
+        bridge.idleCleanupTimer = setTimeout(() => {
+          bridge.idleCleanupTimer = null;
+          if (bridge.clients.size === 0) {
+            bridge.stopped = true;
+            if (bridge.retryTimer) clearTimeout(bridge.retryTimer);
+            void bridge.connection.stop().catch(() => {});
+            signalRBridges.delete(bridge.key);
+          }
+        }, 15000);
+      }
+    });
+  });
 
   // Raw multipart pass-through for exact Dadban ImageUpload/upload forwarding
   app.post(
@@ -295,8 +585,8 @@ async function createServer() {
 
       const contentType = req.headers['content-type'];
       const controller = new AbortController();
-      // Mirrors httpClient.Timeout = TimeSpan.FromMinutes(5) (capped practically at 15s for unreachable LAN)
-      const timeout = setTimeout(() => controller.abort(), 15000);
+      // Mirrors httpClient.Timeout for AI biometric verification on LAN servers
+      const timeout = setTimeout(() => controller.abort(), 45000);
 
       try {
         const rawBody = Buffer.isBuffer(req.body)
@@ -310,6 +600,11 @@ async function createServer() {
         });
 
         const text = await upstream.text();
+        if (!upstream.ok) {
+          console.warn(
+            `[upload-proxy] ${upstream.status} from ${targetUrl} (${text.length} bytes): ${text.slice(0, 200)}`
+          );
+        }
         res.status(upstream.status).type('text/plain; charset=utf-8').send(text);
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unknown error';
@@ -324,7 +619,7 @@ async function createServer() {
     }
   );
 
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '15mb' }));
 
   // Exact GET/POST forwarder for OpenGate (/api/Kiosk/OpenGate POST, local relay GET, or legacy server relay GET)
   app.post('/api/proxy/open-gate', async (req, res) => {
@@ -339,14 +634,22 @@ async function createServer() {
     const timeout = setTimeout(() => controller.abort(), 5000);
 
     try {
+      const hasBody = method === 'POST';
       const upstream = await fetch(targetUrl, {
         method,
+        headers: hasBody ? { 'Content-Type': 'application/json' } : undefined,
+        body: hasBody ? JSON.stringify(req.body?.body ?? {}) : undefined,
         signal: controller.signal,
       });
       const body = await upstream.text();
       const trimmed = body.trim().toLowerCase();
       const isHtmlFallback =
         trimmed.startsWith('<!doctype html') || trimmed.startsWith('<html');
+      if (!upstream.ok || isHtmlFallback) {
+        console.warn(
+          `[open-gate-proxy] ${method} ${targetUrl} -> HTTP ${upstream.status}${isHtmlFallback ? ' (HTML fallback)' : ''}: ${body.slice(0, 160)}`
+        );
+      }
       res.json({
         ok: upstream.ok && !isHtmlFallback,
         status: upstream.status,
@@ -383,18 +686,30 @@ async function createServer() {
     }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
+    const timeout = setTimeout(() => controller.abort(), 15000);
     const start = Date.now();
 
     try {
       const hasBody = method === 'POST' || method === 'PUT';
+      const headers: Record<string, string> = {
+        'Cache-Control': 'no-cache, no-store, max-age=0',
+        Pragma: 'no-cache',
+      };
+      if (hasBody) {
+        headers['Content-Type'] = 'application/json';
+      }
       const upstream = await fetch(targetUrl, {
         method,
-        headers: hasBody ? { 'Content-Type': 'application/json' } : undefined,
+        headers,
         body: hasBody ? JSON.stringify(req.body?.body ?? {}) : undefined,
         signal: controller.signal,
       });
       const text = await upstream.text();
+      if (!upstream.ok) {
+        console.warn(
+          `[json-proxy] ${method} ${targetUrl} -> HTTP ${upstream.status} (${text.length} bytes): ${text.slice(0, 180)}`
+        );
+      }
       res.json({
         ok: upstream.ok,
         status: upstream.status,
@@ -651,6 +966,29 @@ async function createServer() {
     }
   }
 
+  // Safe Express error handler so payload/JSON errors never tear down the kiosk server
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      const status =
+        typeof err === 'object' &&
+        err !== null &&
+        'status' in err &&
+        typeof (err as { status?: unknown }).status === 'number'
+          ? (err as { status: number }).status
+          : 500;
+      const message = err instanceof Error ? err.message : 'Internal server error';
+      console.error('Express error:', message);
+      if (!res.headersSent) {
+        res.status(status).json({ ok: false, error: message });
+      }
+    }
+  );
+
   const effectiveRuntime = buildEffectiveRuntimeConfig();
   const listenPort = Number(process.env.PORT) || effectiveRuntime.config?.port || PORT;
 
@@ -660,8 +998,13 @@ async function createServer() {
     );
   });
 
+  server.on('error', (err) => {
+    console.error('HTTP server socket error:', err);
+  });
+
   const shutdown = (signal: string) => {
     console.log(`Received ${signal}; shutting down Dadban Gate Server gracefully...`);
+    stopAllSignalRBridges();
     server.close(() => {
       process.exit(0);
     });
@@ -671,6 +1014,14 @@ async function createServer() {
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception in Dadban Gate Server:', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled rejection in Dadban Gate Server:', reason);
+});
 
 createServer().catch((err) => {
   console.error('Failed to start server:', err);

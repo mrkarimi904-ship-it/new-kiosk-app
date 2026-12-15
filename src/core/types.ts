@@ -176,6 +176,7 @@ export interface KioskTrafficEntryResponse {
   trafficMode: KioskTrafficMode;
   shouldPrintTicket: boolean;
   shouldOpenGate: boolean;
+  gateOpened?: boolean;
   relayIp?: string;
   relayNum?: number;
   printedAt?: string;
@@ -268,6 +269,7 @@ export interface GateConfig {
   simulationOutcome: SimulationOutcome;
   trafficMode?: KioskTrafficMode;
   syncTrafficModeFromServer?: boolean;
+  swapDualCameras?: boolean;
 }
 
 export interface FaceRect {

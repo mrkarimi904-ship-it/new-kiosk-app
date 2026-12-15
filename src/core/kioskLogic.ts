@@ -132,7 +132,8 @@ export const SAMPLE_KIOSK_BRANCHES: KioskBranch[] = [
 
 const PERSIAN_DIGITS = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
 
-export function toPersianNumbers(input: string | number): string {
+export function toPersianNumbers(input: string | number | undefined | null): string {
+  if (input === undefined || input === null) return '';
   return String(input).replace(/\d/g, (d) => PERSIAN_DIGITS[Number(d)] ?? d);
 }
 
@@ -148,8 +149,8 @@ export function normalizeScorePercent(score: number | undefined | null): number 
 /**
  * Formats room labels cleanly without duplicating a leading "اتاق" prefix.
  */
-export function formatRoomLabel(room: string | undefined | null): string {
-  const cleaned = (room || '').trim().replace(/^اتاق\s+/i, '').trim();
+export function formatRoomLabel(room: string | number | undefined | null): string {
+  const cleaned = String(room ?? '').trim().replace(/^اتاق\s+/i, '').trim();
   if (!cleaned) return '';
   return `اتاق ${toPersianNumbers(cleaned)}`;
 }
@@ -325,19 +326,325 @@ export function buildKioskTrafficEntryUrl(
   return `${normalizeApiBase(config)}/api/Kiosk/TrafficEntry`;
 }
 
+export function buildKioskFast1Url(
+  config: Pick<GateConfig, 'kioskApiBase' | 'signalServer' | 'gateNumber'>
+): string {
+  const gn = encodeURIComponent(config.gateNumber.trim() || '1');
+  return `${normalizeApiBase(config)}/api/Kiosk/Fast1?gn=${gn}`;
+}
+
+export function buildKioskFast2Url(
+  config: Pick<GateConfig, 'kioskApiBase' | 'signalServer' | 'gateNumber'>
+): string {
+  const gn = encodeURIComponent(config.gateNumber.trim() || '1');
+  return `${normalizeApiBase(config)}/api/Kiosk/Fast2?gn=${gn}`;
+}
+
+export function buildKioskFastEntryUrl(
+  config: Pick<GateConfig, 'kioskApiBase' | 'signalServer' | 'gateNumber'>
+): string {
+  const gn = encodeURIComponent(config.gateNumber.trim() || '1');
+  return `${normalizeApiBase(config)}/api/Kiosk/FastEntry?gn=${gn}`;
+}
+
+export function buildSignalRHubUrl(
+  config: Pick<GateConfig, 'kioskApiBase' | 'signalServer'>
+): string {
+  const raw = (config.signalServer || '').trim();
+  if (raw) {
+    const withScheme = /^https?:\/\//i.test(raw) ? raw : `http://${raw}`;
+    try {
+      const u = new URL(withScheme);
+      if (!u.pathname || u.pathname === '/') {
+        u.pathname = '/message';
+      }
+      return u.toString().replace(/\/+$/, '');
+    } catch {
+      // fall through to normalizeApiBase
+    }
+  }
+  return `${normalizeApiBase(config)}/message`;
+}
+
+export interface ParsedSignalRTrafficModeEvent {
+  matched: boolean;
+  appliesToGate: boolean;
+  eventName: string;
+  config?: KioskTrafficModeConfig;
+}
+
+function tryParseJsonIfString(val: unknown): unknown {
+  if (typeof val !== 'string') return val;
+  const cleaned = val.replace(/^\uFEFF/, '').trim();
+  if (!cleaned) return val;
+  if (
+    (cleaned.startsWith('{') && cleaned.endsWith('}')) ||
+    (cleaned.startsWith('[') && cleaned.endsWith(']')) ||
+    (cleaned.startsWith('"') && cleaned.endsWith('"'))
+  ) {
+    try {
+      const parsed = JSON.parse(cleaned);
+      if (typeof parsed === 'string') {
+        return tryParseJsonIfString(parsed);
+      }
+      return parsed;
+    } catch {
+      return val;
+    }
+  }
+  return val;
+}
+
+function parseGateNumberList(raw: unknown): number[] {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => Number.parseInt(String(item ?? '').trim(), 10))
+      .filter((n) => Number.isFinite(n));
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw
+      .split(/[,;|\s]+/)
+      .map((item) => Number.parseInt(item.trim(), 10))
+      .filter((n) => Number.isFinite(n));
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return [Math.trunc(raw)];
+  }
+  return [];
+}
+
+/**
+ * Parses live SignalR /message hub broadcasts:
+ * - KIOSK_TRAFFIC_MODE_CHANGED
+ * - TrafficModeChanged
+ * - SendMessage (when eventType === "KIOSK_TRAFFIC_MODE_CHANGED")
+ * Enforces applyToAll vs targetGateNumbers gate targeting.
+ */
+export function parseSignalRTrafficModeEvent(
+  eventName: string,
+  args: unknown[],
+  kioskGateNumber: string | number
+): ParsedSignalRTrafficModeEvent {
+  const normEvent = (eventName || '').trim();
+  const isDirectEvent =
+    normEvent === 'KIOSK_TRAFFIC_MODE_CHANGED' ||
+    normEvent === 'TrafficModeChanged' ||
+    normEvent.toLowerCase() === 'kiosk_traffic_mode_changed' ||
+    normEvent.toLowerCase() === 'trafficmodechanged';
+  const isSendMessage = normEvent.toLowerCase() === 'sendmessage';
+
+  if (!isDirectEvent && !isSendMessage) {
+    return { matched: false, appliesToGate: false, eventName: normEvent };
+  }
+
+  const parsedArgs = args.map((arg) => tryParseJsonIfString(arg));
+  let payloadObj: Record<string, unknown> | undefined;
+
+  for (let i = parsedArgs.length - 1; i >= 0; i--) {
+    const item = parsedArgs[i];
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const rec = item as Record<string, unknown>;
+      if (
+        isDirectEvent ||
+        rec.eventType !== undefined ||
+        rec.EventType !== undefined ||
+        hasExplicitTrafficModeField(rec, kioskGateNumber)
+      ) {
+        payloadObj = rec;
+        break;
+      }
+    }
+  }
+
+  if (isSendMessage) {
+    const firstArgStr = typeof parsedArgs[0] === 'string' ? parsedArgs[0].trim() : '';
+    const rawEventType = String(
+      payloadObj?.eventType ??
+        payloadObj?.EventType ??
+        payloadObj?.type ??
+        payloadObj?.Type ??
+        payloadObj?.event ??
+        payloadObj?.Event ??
+        firstArgStr
+    ).trim();
+
+    const isTrafficModeSignal =
+      rawEventType === 'KIOSK_TRAFFIC_MODE_CHANGED' ||
+      rawEventType === 'TrafficModeChanged' ||
+      rawEventType.toLowerCase() === 'kiosk_traffic_mode_changed' ||
+      rawEventType.toLowerCase() === 'trafficmodechanged';
+
+    if (!isTrafficModeSignal) {
+      return { matched: false, appliesToGate: false, eventName: normEvent };
+    }
+  }
+
+  const targetPayload: unknown = payloadObj ?? parsedArgs[parsedArgs.length - 1];
+  if (targetPayload === undefined || targetPayload === null || targetPayload === '') {
+    return { matched: false, appliesToGate: false, eventName: normEvent };
+  }
+
+  if (
+    typeof targetPayload === 'object' &&
+    !hasExplicitTrafficModeField(targetPayload, kioskGateNumber)
+  ) {
+    return { matched: false, appliesToGate: false, eventName: normEvent };
+  }
+
+  const myGate = Number.parseInt(String(kioskGateNumber), 10) || 1;
+  const rec = payloadObj;
+  const innerData =
+    rec && typeof rec.data === 'object' && rec.data !== null && !Array.isArray(rec.data)
+      ? (rec.data as Record<string, unknown>)
+      : rec && typeof rec.Data === 'object' && rec.Data !== null && !Array.isArray(rec.Data)
+        ? (rec.Data as Record<string, unknown>)
+        : undefined;
+
+  const rawApplyToAll =
+    rec?.applyToAll ??
+    rec?.ApplyToAll ??
+    innerData?.applyToAll ??
+    innerData?.ApplyToAll;
+
+  const rawTargets =
+    rec?.targetGateNumbers ??
+    rec?.TargetGateNumbers ??
+    rec?.gateNumbers ??
+    rec?.GateNumbers ??
+    innerData?.targetGateNumbers ??
+    innerData?.TargetGateNumbers ??
+    innerData?.gateNumbers ??
+    innerData?.GateNumbers;
+
+  const targetList = parseGateNumberList(rawTargets);
+
+  let appliesToGate = true;
+  if (rawApplyToAll === false || rawApplyToAll === 'false' || rawApplyToAll === 0) {
+    if (targetList.length > 0) {
+      appliesToGate = targetList.includes(myGate);
+    } else {
+      const singleGateRaw =
+        rec?.gateNumber ??
+        rec?.GateNumber ??
+        innerData?.gateNumber ??
+        innerData?.GateNumber;
+      const singleGate = Number.parseInt(String(singleGateRaw ?? ''), 10);
+      appliesToGate = Number.isFinite(singleGate) ? singleGate === myGate : false;
+    }
+  } else if (rawApplyToAll === undefined && targetList.length > 0) {
+    appliesToGate = targetList.includes(myGate);
+  }
+
+  const normalized = normalizeTrafficModeResponse(targetPayload, myGate);
+  return {
+    matched: true,
+    appliesToGate,
+    eventName: normEvent,
+    config: {
+      ...normalized,
+      gateNumber: myGate,
+    },
+  };
+}
+
 export function normalizeTrafficModeValue(
   rawMode: unknown,
   modeCode?: unknown
 ): KioskTrafficMode {
-  if (typeof rawMode === 'string') {
-    const cleaned = rawMode.trim().toLowerCase();
-    if (cleaned === 'fast_1' || cleaned === 'fast1' || cleaned === '1') return 'fast_1';
-    if (cleaned === 'fast_2' || cleaned === 'fast2' || cleaned === '2') return 'fast_2';
-    if (cleaned === 'normal' || cleaned === '0') return 'normal';
+  const fromNumeric = (n: number): KioskTrafficMode | null => {
+    if (!Number.isFinite(n)) return null;
+    if (n === 1) return 'fast_1';
+    if (n === 2) return 'fast_2';
+    if (n === 0) return 'normal';
+    return null;
+  };
+
+  if (typeof rawMode === 'number') {
+    const parsed = fromNumeric(rawMode);
+    if (parsed) return parsed;
   }
-  const code = Number(modeCode);
-  if (code === 1) return 'fast_1';
-  if (code === 2) return 'fast_2';
+
+  if (typeof rawMode === 'string') {
+    // Normalize Persian/Arabic digits to ASCII digits first
+    const asciiDigits = rawMode
+      .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+      .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+    const trimmed = asciiDigits.trim();
+    const cleaned = trimmed.toLowerCase().replace(/[\s-]+/g, '_');
+
+    if (
+      cleaned === 'fast_1' ||
+      cleaned === 'fast1' ||
+      cleaned === 'fast_one' ||
+      cleaned === 'quick_1' ||
+      cleaned === 'quick1' ||
+      cleaned === 'mode_1' ||
+      cleaned === 'mode1' ||
+      cleaned === 'type_1' ||
+      cleaned === 'type1' ||
+      cleaned === 'face_only' ||
+      cleaned === 'faceonly' ||
+      cleaned === '1' ||
+      trimmed.includes('سریع 1') ||
+      trimmed.includes('سریع1') ||
+      trimmed.includes('سریع_1') ||
+      trimmed.includes('فقط چهره') ||
+      trimmed.includes('فقط عکس')
+    ) {
+      return 'fast_1';
+    }
+    if (
+      cleaned === 'fast_2' ||
+      cleaned === 'fast2' ||
+      cleaned === 'fast_two' ||
+      cleaned === 'quick_2' ||
+      cleaned === 'quick2' ||
+      cleaned === 'mode_2' ||
+      cleaned === 'mode2' ||
+      cleaned === 'type_2' ||
+      cleaned === 'type2' ||
+      cleaned === 'button_only' ||
+      cleaned === 'buttononly' ||
+      cleaned === 'ticket_only' ||
+      cleaned === 'ticketonly' ||
+      cleaned === 'touch_only' ||
+      cleaned === '2' ||
+      trimmed.includes('سریع 2') ||
+      trimmed.includes('سریع2') ||
+      trimmed.includes('سریع_2') ||
+      trimmed.includes('دکمه شماره') ||
+      trimmed.includes('دریافت شماره')
+    ) {
+      return 'fast_2';
+    }
+    if (
+      cleaned === 'normal' ||
+      cleaned === 'standard' ||
+      cleaned === 'default' ||
+      cleaned === 'regular' ||
+      cleaned === 'mode_0' ||
+      cleaned === 'mode0' ||
+      cleaned === '0' ||
+      trimmed.includes('معمولی') ||
+      trimmed.includes('عادی')
+    ) {
+      return 'normal';
+    }
+  }
+
+  if (typeof modeCode === 'string') {
+    const asciiCode = modeCode
+      .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+      .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+      .trim();
+    const num = Number(asciiCode);
+    const parsed = fromNumeric(num);
+    if (parsed) return parsed;
+  } else if (typeof modeCode === 'number') {
+    const parsed = fromNumeric(modeCode);
+    if (parsed) return parsed;
+  }
+
   return 'normal';
 }
 
@@ -382,37 +689,269 @@ export function getTrafficModeDefaults(
   };
 }
 
+function unwrapRecord(candidate: unknown): Record<string, unknown> | undefined {
+  return candidate && typeof candidate === 'object' && !Array.isArray(candidate)
+    ? (candidate as Record<string, unknown>)
+    : undefined;
+}
+
+function pickGateRecordFromArray(
+  items: unknown[],
+  targetGateNumber: number
+): Record<string, unknown> | undefined {
+  const objects = items
+    .map((item) => unwrapRecord(item))
+    .filter((item): item is Record<string, unknown> => Boolean(item));
+  if (objects.length === 0) return undefined;
+
+  const matched = objects.find((item) => {
+    const rawGn =
+      item.gateNumber ??
+      item.GateNumber ??
+      item.gateId ??
+      item.GateId ??
+      item.gn ??
+      item.Gn ??
+      item.id ??
+      item.Id;
+    const parsedGn = Number.parseInt(String(rawGn ?? ''), 10);
+    return Number.isFinite(parsedGn) && parsedGn === targetGateNumber;
+  });
+
+  if (matched) return matched;
+  return objects.length === 1 ? objects[0] : undefined;
+}
+
+function extractTrafficModeObject(
+  raw: unknown,
+  targetGateNumber: number
+): {
+  envelope?: Record<string, unknown>;
+  source?: Record<string, unknown>;
+  primitive?: string | number;
+} {
+  if (typeof raw === 'string' || typeof raw === 'number') {
+    return { primitive: raw };
+  }
+
+  if (Array.isArray(raw)) {
+    const matched = pickGateRecordFromArray(raw, targetGateNumber);
+    return matched ? extractTrafficModeObject(matched, targetGateNumber) : {};
+  }
+
+  const root = unwrapRecord(raw);
+  if (!root) return {};
+
+  // Check if root wraps an array of gate modes (e.g. { gates: [...] }, { data: [...] })
+  for (const arrayKey of [
+    'gates',
+    'Gates',
+    'gateModes',
+    'GateModes',
+    'trafficModes',
+    'TrafficModes',
+    'items',
+    'Items',
+    'data',
+    'Data',
+    'result',
+    'Result',
+  ]) {
+    const candidate = root[arrayKey];
+    if (Array.isArray(candidate)) {
+      const matched = pickGateRecordFromArray(candidate, targetGateNumber);
+      if (matched) {
+        return { envelope: matched, source: matched };
+      }
+    }
+  }
+
+  // Check primitive wrapper fields (e.g. { ok: true, data: "fast_2" } or { value: 1 })
+  for (const primKey of ['data', 'Data', 'result', 'Result', 'value', 'Value']) {
+    const candidate = root[primKey];
+    if (typeof candidate === 'string' || typeof candidate === 'number') {
+      return { envelope: root, source: root, primitive: candidate };
+    }
+  }
+
+  const envelope =
+    unwrapRecord(root.data) ??
+    unwrapRecord(root.Data) ??
+    unwrapRecord(root.result) ??
+    unwrapRecord(root.Result) ??
+    unwrapRecord(root.config) ??
+    unwrapRecord(root.Config) ??
+    unwrapRecord(root.settings) ??
+    unwrapRecord(root.Settings) ??
+    unwrapRecord(root.value) ??
+    unwrapRecord(root.Value) ??
+    root;
+
+  // Check if the unwrapped envelope itself contains a gates array
+  for (const arrayKey of ['gates', 'Gates', 'gateModes', 'GateModes', 'trafficModes', 'TrafficModes', 'items', 'Items']) {
+    const candidate = envelope[arrayKey];
+    if (Array.isArray(candidate)) {
+      const matched = pickGateRecordFromArray(candidate, targetGateNumber);
+      if (matched) {
+        return { envelope: matched, source: matched };
+      }
+    }
+  }
+
+  const nested =
+    unwrapRecord(envelope.trafficMode) ??
+    unwrapRecord(envelope.TrafficMode) ??
+    unwrapRecord(envelope.kioskTrafficMode) ??
+    unwrapRecord(envelope.KioskTrafficMode) ??
+    unwrapRecord(root.trafficMode) ??
+    unwrapRecord(root.TrafficMode);
+
+  return { envelope, source: nested ?? envelope };
+}
+
+export function hasExplicitTrafficModeField(
+  raw: unknown,
+  fallbackGateNumber: string | number = 1
+): boolean {
+  const targetGn = Number.parseInt(String(fallbackGateNumber), 10) || 1;
+  const { envelope, source, primitive } = extractTrafficModeObject(raw, targetGn);
+  if (primitive !== undefined && primitive !== '') return true;
+  const targets = [envelope, source].filter((o): o is Record<string, unknown> => Boolean(o));
+  const keys = [
+    'kioskTrafficMode',
+    'KioskTrafficMode',
+    'kiosk_traffic_mode',
+    'trafficMode',
+    'TrafficMode',
+    'traffic_mode',
+    'kioskMode',
+    'KioskMode',
+    'trafficType',
+    'TrafficType',
+    'entryType',
+    'EntryType',
+    'entryMode',
+    'EntryMode',
+    'modeCode',
+    'ModeCode',
+    'mode',
+    'Mode',
+    'type',
+    'Type',
+  ];
+  for (const obj of targets) {
+    for (const key of keys) {
+      const val = obj[key];
+      if (val !== undefined && val !== null && val !== '') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function normalizeTrafficModeResponse(
-  raw: Record<string, unknown>,
+  raw: unknown,
   fallbackGateNumber: string | number = 1
 ): KioskTrafficModeConfig {
-  const nested =
-    raw.trafficMode && typeof raw.trafficMode === 'object' && !Array.isArray(raw.trafficMode)
-      ? (raw.trafficMode as Record<string, unknown>)
-      : raw.TrafficMode && typeof raw.TrafficMode === 'object' && !Array.isArray(raw.TrafficMode)
-        ? (raw.TrafficMode as Record<string, unknown>)
-        : undefined;
-  const source = nested ?? raw;
+  const targetGn = Number.parseInt(String(fallbackGateNumber), 10) || 1;
+  const { envelope: maybeEnvelope, source: maybeSource, primitive } = extractTrafficModeObject(
+    raw,
+    targetGn
+  );
 
-  const rawMode =
-    raw.kioskTrafficMode ??
-    raw.KioskTrafficMode ??
-    source.kioskTrafficMode ??
-    source.KioskTrafficMode ??
-    (typeof raw.trafficMode === 'string' ? raw.trafficMode : undefined) ??
-    (typeof raw.TrafficMode === 'string' ? raw.TrafficMode : undefined);
-  const rawCode = raw.modeCode ?? raw.ModeCode ?? source.modeCode ?? source.ModeCode;
+  if (!maybeEnvelope && !maybeSource) {
+    const mode = normalizeTrafficModeValue(primitive);
+    return getTrafficModeDefaults(mode, targetGn);
+  }
+
+  const root = unwrapRecord(raw) ?? {};
+  const envelope = maybeEnvelope ?? root;
+  const source = maybeSource ?? envelope;
+
+  const pickVal = (...vals: unknown[]): unknown => {
+    for (const v of vals) {
+      if (v !== undefined && v !== null && v !== '') return v;
+    }
+    return undefined;
+  };
+
+  const pickScalar = (val: unknown): string | number | undefined =>
+    typeof val === 'string' || typeof val === 'number' ? val : undefined;
+
+  const rawMode = pickVal(
+    primitive,
+    pickScalar(envelope.kioskTrafficMode),
+    pickScalar(envelope.KioskTrafficMode),
+    pickScalar(envelope.kiosk_traffic_mode),
+    pickScalar(source.kioskTrafficMode),
+    pickScalar(source.KioskTrafficMode),
+    pickScalar(source.kiosk_traffic_mode),
+    pickScalar(envelope.trafficMode),
+    pickScalar(envelope.TrafficMode),
+    pickScalar(root.trafficMode),
+    pickScalar(root.TrafficMode),
+    pickScalar(source.traffic_mode),
+    pickScalar(envelope.traffic_mode),
+    pickScalar(source.kioskMode),
+    pickScalar(source.KioskMode),
+    pickScalar(envelope.kioskMode),
+    pickScalar(envelope.KioskMode),
+    pickScalar(source.trafficType),
+    pickScalar(source.TrafficType),
+    pickScalar(envelope.trafficType),
+    pickScalar(envelope.TrafficType),
+    pickScalar(source.entryType),
+    pickScalar(source.EntryType),
+    pickScalar(envelope.entryType),
+    pickScalar(envelope.EntryType),
+    pickScalar(source.entryMode),
+    pickScalar(source.EntryMode),
+    pickScalar(envelope.entryMode),
+    pickScalar(envelope.EntryMode),
+    pickScalar(source.mode),
+    pickScalar(source.Mode),
+    pickScalar(envelope.mode),
+    pickScalar(envelope.Mode),
+    pickScalar(source.type),
+    pickScalar(source.Type),
+    pickScalar(envelope.type),
+    pickScalar(envelope.Type)
+  );
+  const rawCode = pickVal(
+    envelope.modeCode,
+    envelope.ModeCode,
+    source.modeCode,
+    source.ModeCode,
+    root.modeCode,
+    root.ModeCode
+  );
   const mode = normalizeTrafficModeValue(rawMode, rawCode);
   const defaults = getTrafficModeDefaults(
     mode,
-    Number(raw.gateNumber ?? raw.GateNumber ?? source.gateNumber ?? source.GateNumber ?? fallbackGateNumber) || 1
+    Number(
+      pickVal(
+        envelope.gateNumber,
+        envelope.GateNumber,
+        source.gateNumber,
+        source.GateNumber,
+        root.gateNumber,
+        root.GateNumber,
+        targetGn
+      )
+    ) || targetGn
   );
 
-  const reqIdCard = source.requiresIdCard ?? source.RequiresIdCard ?? raw.requiresIdCard ?? raw.RequiresIdCard;
-  const reqFaceCap = source.requiresFaceCapture ?? source.RequiresFaceCapture ?? raw.requiresFaceCapture ?? raw.RequiresFaceCapture;
-  const reqFaceCmp = source.requiresFaceCompare ?? source.RequiresFaceCompare ?? raw.requiresFaceCompare ?? raw.RequiresFaceCompare;
-  const printsTicket = source.printsTurnTicket ?? source.PrintsTurnTicket ?? raw.printsTurnTicket ?? raw.PrintsTurnTicket;
-  const opensGate = source.opensGateImmediately ?? source.OpensGateImmediately ?? raw.opensGateImmediately ?? raw.OpensGateImmediately;
+  const reqIdCard =
+    source.requiresIdCard ?? source.RequiresIdCard ?? envelope.requiresIdCard ?? envelope.RequiresIdCard;
+  const reqFaceCap =
+    source.requiresFaceCapture ?? source.RequiresFaceCapture ?? envelope.requiresFaceCapture ?? envelope.RequiresFaceCapture;
+  const reqFaceCmp =
+    source.requiresFaceCompare ?? source.RequiresFaceCompare ?? envelope.requiresFaceCompare ?? envelope.RequiresFaceCompare;
+  const printsTicket =
+    source.printsTurnTicket ?? source.PrintsTurnTicket ?? envelope.printsTurnTicket ?? envelope.PrintsTurnTicket;
+  const opensGate =
+    source.opensGateImmediately ?? source.OpensGateImmediately ?? envelope.opensGateImmediately ?? envelope.OpensGateImmediately;
 
   return {
     gateNumber: defaults.gateNumber,
@@ -426,7 +965,31 @@ export function normalizeTrafficModeResponse(
   };
 }
 
-export function getTrafficModeLabel(mode: KioskTrafficMode): string {
+/**
+ * Resolves the effective traffic mode safely across startup `.env` defaults,
+ * simulation/manual overrides, and server `GET /api/Kiosk/TrafficMode` polls.
+ */
+export function resolveEffectiveTrafficMode(params: {
+  executionMode: 'live' | 'simulation';
+  configuredMode?: KioskTrafficMode;
+  syncFromServer?: boolean;
+  gateNumber: string | number;
+  serverResult?: { ok: boolean; data: KioskTrafficModeConfig } | null;
+}): KioskTrafficModeConfig {
+  const localDefaults = getTrafficModeDefaults(
+    params.configuredMode || 'normal',
+    params.gateNumber
+  );
+  if (params.executionMode === 'simulation' || params.syncFromServer === false) {
+    return localDefaults;
+  }
+  if (params.serverResult?.ok && params.serverResult.data) {
+    return params.serverResult.data;
+  }
+  return localDefaults;
+}
+
+export function getTrafficModeLabel(mode: KioskTrafficMode | string | undefined): string {
   switch (mode) {
     case 'fast_1':
       return 'تردد سریع ۱ (فقط عکس چهره)';
@@ -473,24 +1036,117 @@ export function buildTrafficEntryPayload(input: {
 export function parseTrafficEntryResponse(
   raw: Record<string, unknown>
 ): KioskTrafficEntryResponse {
-  const mode = normalizeTrafficModeValue(raw.trafficMode ?? raw.TrafficMode);
-  const entryId = Number(raw.entryId ?? raw.EntryId ?? raw.turnNumber ?? raw.TurnNumber ?? 0) || 0;
-  const turnNumber = Number(raw.turnNumber ?? raw.TurnNumber ?? entryId) || entryId;
+  const unwrap = (val: unknown): Record<string, unknown> | undefined =>
+    val && typeof val === 'object' && !Array.isArray(val)
+      ? (val as Record<string, unknown>)
+      : undefined;
+
+  const src =
+    unwrap(raw.data) ??
+    unwrap(raw.Data) ??
+    unwrap(raw.result) ??
+    unwrap(raw.Result) ??
+    unwrap(raw.entry) ??
+    unwrap(raw.Entry) ??
+    raw;
+
+  const mode = normalizeTrafficModeValue(
+    src.trafficMode ??
+      src.TrafficMode ??
+      src.kioskTrafficMode ??
+      src.KioskTrafficMode ??
+      raw.trafficMode ??
+      raw.TrafficMode,
+    src.modeCode ?? src.ModeCode ?? raw.modeCode ?? raw.ModeCode
+  );
+
+  const parseIntSafe = (val: unknown): number => {
+    if (val === undefined || val === null || val === '') return 0;
+    const ascii = String(val)
+      .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+      .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+    return Number.parseInt(ascii.replace(/[^\d]/g, ''), 10) || 0;
+  };
+
+  const rawLegacyId = parseIntSafe(src.id ?? src.Id ?? src.ID ?? raw.id ?? raw.Id);
+  const rawTurnCandidate = parseIntSafe(
+    src.turnNumber ??
+      src.TurnNumber ??
+      src.ticketNumber ??
+      src.TicketNumber ??
+      src.appointmentNumber ??
+      src.AppointmentNumber ??
+      src.nobat ??
+      src.Nobat ??
+      raw.turnNumber ??
+      raw.TurnNumber
+  );
+  const rawEntryCandidate = parseIntSafe(
+    src.entryId ?? src.EntryId ?? raw.entryId ?? raw.EntryId
+  );
+
+  const entryId = rawEntryCandidate || rawTurnCandidate || rawLegacyId;
+  const turnNumber = rawTurnCandidate || rawLegacyId || entryId;
+
+  const rawOk =
+    src.ok ??
+    src.Ok ??
+    src.success ??
+    src.Success ??
+    raw.ok ??
+    raw.Ok ??
+    raw.success ??
+    raw.Success;
+  const matchedFlag = src.matched ?? src.Matched;
+  const ok =
+    rawOk !== undefined
+      ? Boolean(rawOk)
+      : matchedFlag !== undefined
+        ? Boolean(matchedFlag)
+        : true;
+
+  const rawGateOpened =
+    src.gateOpened ?? src.GateOpened ?? raw.gateOpened ?? raw.GateOpened;
+  const gateOpened = typeof rawGateOpened === 'boolean' ? rawGateOpened : undefined;
+
+  const rawShouldOpen =
+    src.shouldOpenGate ?? src.ShouldOpenGate ?? raw.shouldOpenGate ?? raw.ShouldOpenGate;
+  const shouldOpenGate =
+    typeof rawShouldOpen === 'boolean'
+      ? rawShouldOpen
+      : gateOpened !== undefined
+        ? !gateOpened
+        : true;
+
+  const msgCandidate =
+    src.message ?? src.Message ?? raw.message ?? raw.Message ?? src.error ?? src.Error ?? raw.error ?? raw.Error;
+
   return {
-    ok: Boolean(raw.ok ?? true),
+    ok,
     entryId,
     turnNumber,
-    trackingCode: String(raw.trackingCode ?? raw.TrackingCode ?? (turnNumber ? `TURN-${turnNumber}` : '')),
+    trackingCode: String(
+      src.trackingCode ??
+        src.TrackingCode ??
+        (turnNumber ? `TURN-${turnNumber}` : '')
+    ),
     trafficMode: mode,
-    shouldPrintTicket: Boolean(raw.shouldPrintTicket ?? raw.ShouldPrintTicket ?? true),
-    shouldOpenGate: Boolean(raw.shouldOpenGate ?? raw.ShouldOpenGate ?? true),
-    relayIp: raw.relayIp ?? raw.RelayIp ? String(raw.relayIp ?? raw.RelayIp) : undefined,
+    shouldPrintTicket: Boolean(
+      src.shouldPrintTicket ?? src.ShouldPrintTicket ?? true
+    ),
+    shouldOpenGate,
+    gateOpened,
+    relayIp:
+      src.relayIp ?? src.RelayIp ? String(src.relayIp ?? src.RelayIp) : undefined,
     relayNum:
-      raw.relayNum !== undefined || raw.RelayNum !== undefined
-        ? Number(raw.relayNum ?? raw.RelayNum)
+      src.relayNum !== undefined || src.RelayNum !== undefined
+        ? Number(src.relayNum ?? src.RelayNum)
         : undefined,
-    printedAt: raw.printedAt ?? raw.PrintedAt ? String(raw.printedAt ?? raw.PrintedAt) : undefined,
-    message: raw.message ? String(raw.message) : undefined,
+    printedAt:
+      src.printedAt ?? src.PrintedAt
+        ? String(src.printedAt ?? src.PrintedAt)
+        : undefined,
+    message: msgCandidate ? String(msgCandidate) : undefined,
   };
 }
 
@@ -770,16 +1426,104 @@ export function decidePrintIsolation(params: {
 /**
  * Unified response parser supporting BOTH:
  * 1) New POST /api/Kiosk/Verify JSON ({ ok, matched, turnNumber, entryId, queueRecordId, livenessLabel, livenessScore, compareScore, minCompareScore, gateOpened, message, queueRecord })
- * 2) Legacy POST /ImageUpload/upload JSON ({ message, id })
+ * 2) Legacy POST /ImageUpload/upload JSON ({ message, id }) — including PascalCase, double-serialized JSON strings, wrapped { data / result } envelopes, BOM prefixes, and plain-text ticket responses.
  */
 export function parseVerificationResponse(rawText: string): VerificationResult {
-  let parsed: Record<string, unknown> | null = null;
+  const cleaned = String(rawText ?? '').replace(/^\uFEFF/, '').trim();
+  const lower = cleaned.toLowerCase();
+
+  if (!cleaned || lower.startsWith('<!doctype html') || lower.startsWith('<html')) {
+    return {
+      kind: 'invalid_json',
+      rawMessage: rawText,
+      displayMessage: 'پاسخ سرور نامعتبر است',
+      ticketNumber: '',
+    };
+  }
+
+  const unwrapObj = (candidate: unknown): Record<string, unknown> | null =>
+    candidate && typeof candidate === 'object' && !Array.isArray(candidate)
+      ? (candidate as Record<string, unknown>)
+      : null;
+
+  const cleanTicketStr = (val: unknown): string =>
+    val !== undefined && val !== null
+      ? String(val).replace(/\{/g, '').replace(/\}/g, '').trim()
+      : '';
+
+  const hasNegation = (text: string): boolean =>
+    /نشد|عدم|ناموفق|ندارد|خطا|نامعتبر|رد\s*شد|مغایرت/i.test(text);
+
+  const hasPositiveApprovalWord = (text: string): boolean =>
+    !hasNegation(text) &&
+    (/تائید|تایید|تأیید|تأئید|موفق|وارد\s*شوید|مطابقت\s*دارد/i.test(text) ||
+      /\b(approved|matched|verified|success)\b/i.test(text));
+
+  let parsedRaw: unknown = null;
+  let jsonOk = false;
   try {
-    const obj = JSON.parse(rawText);
-    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-      parsed = obj as Record<string, unknown>;
+    parsedRaw = JSON.parse(cleaned);
+    jsonOk = true;
+    // Handle double-serialized JSON strings returned by ASP.NET / Newtonsoft (e.g. "\"{\\\"message\\\":...}\"")
+    if (typeof parsedRaw === 'string') {
+      const inner = parsedRaw.replace(/^\uFEFF/, '').trim();
+      if (inner.startsWith('{') && inner.endsWith('}')) {
+        try {
+          parsedRaw = JSON.parse(inner);
+        } catch {
+          // Keep as plain string below
+        }
+      }
     }
   } catch {
+    jsonOk = false;
+  }
+
+  // Handle non-JSON / primitive plain-text responses from legacy gateways (never HTML)
+  const topObj = unwrapObj(parsedRaw);
+  if (!topObj) {
+    const plainText =
+      jsonOk && (typeof parsedRaw === 'string' || typeof parsedRaw === 'number')
+        ? String(parsedRaw).trim()
+        : cleaned;
+
+    if (!plainText || plainText.startsWith('<')) {
+      return {
+        kind: 'invalid_json',
+        rawMessage: rawText,
+        displayMessage: 'پاسخ سرور نامعتبر است',
+        ticketNumber: '',
+      };
+    }
+
+    if (/^\{?\s*\d{1,10}\s*\}?$/.test(plainText)) {
+      return {
+        kind: 'approved',
+        rawMessage: plainText,
+        displayMessage: 'لطفا وارد شوید و منتظر اعلام نوبت بمانید',
+        ticketNumber: cleanTicketStr(plainText),
+      };
+    }
+
+    if (plainText.includes('زنده یا واقعی')) {
+      return {
+        kind: 'liveness_fail',
+        rawMessage: plainText,
+        displayMessage: 'عدم تشخیص چهره زنده یا واقعی',
+        ticketNumber: '',
+      };
+    }
+
+    if (hasPositiveApprovalWord(plainText)) {
+      const numMatch = plainText.match(/\{?\s*(\d{1,10})\s*\}?/);
+      return {
+        kind: 'approved',
+        rawMessage: plainText,
+        displayMessage: 'لطفا وارد شوید و منتظر اعلام نوبت بمانید',
+        ticketNumber: numMatch ? numMatch[1] : '',
+      };
+    }
+
     return {
       kind: 'invalid_json',
       rawMessage: rawText,
@@ -788,62 +1532,222 @@ export function parseVerificationResponse(rawText: string): VerificationResult {
     };
   }
 
-  if (!parsed) {
-    return {
-      kind: 'invalid_json',
-      rawMessage: rawText,
-      displayMessage: 'پاسخ سرور نامعتبر است',
-      ticketNumber: '',
-    };
-  }
+  const envelope =
+    unwrapObj(topObj.data) ??
+    unwrapObj(topObj.Data) ??
+    unwrapObj(topObj.result) ??
+    unwrapObj(topObj.Result) ??
+    topObj;
 
-  // Detect new /api/Kiosk/Verify schema (has `matched` boolean or `turnNumber` / `entryId`)
+  const pickVal = (...vals: unknown[]): unknown => {
+    for (const v of vals) {
+      if (v !== undefined && v !== null) return v;
+    }
+    return undefined;
+  };
+
+  const toOptionalNum = (val: unknown): number | undefined => {
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    if (typeof val === 'string' && val.trim() !== '') {
+      const n = Number(val.trim());
+      if (Number.isFinite(n)) return n;
+    }
+    return undefined;
+  };
+
+  const toOptionalBool = (val: unknown): boolean | undefined => {
+    if (typeof val === 'boolean') return val;
+    if (typeof val === 'string') {
+      const s = val.trim().toLowerCase();
+      if (s === 'true') return true;
+      if (s === 'false') return false;
+    }
+    return undefined;
+  };
+
+  const rawMatched = toOptionalBool(
+    pickVal(
+      envelope.matched,
+      envelope.Matched,
+      envelope.isMatched,
+      envelope.IsMatched,
+      envelope.isMatch,
+      envelope.IsMatch,
+      topObj.matched,
+      topObj.Matched
+    )
+  );
+  const rawOk = toOptionalBool(
+    pickVal(
+      envelope.ok,
+      envelope.Ok,
+      envelope.success,
+      envelope.Success,
+      envelope.isSuccess,
+      envelope.IsSuccess,
+      topObj.ok,
+      topObj.Ok,
+      topObj.success,
+      topObj.Success
+    )
+  );
+  const rawTurn = pickVal(
+    envelope.turnNumber,
+    envelope.TurnNumber,
+    envelope.turn_number,
+    envelope.nobat,
+    envelope.Nobat,
+    envelope.appointmentNumber,
+    envelope.AppointmentNumber,
+    envelope.ticketNumber,
+    envelope.TicketNumber,
+    topObj.turnNumber,
+    topObj.TurnNumber
+  );
+  const rawEntryId = pickVal(
+    envelope.entryId,
+    envelope.EntryId,
+    envelope.entry_id,
+    topObj.entryId,
+    topObj.EntryId
+  );
+  const rawLegacyId = pickVal(
+    envelope.id,
+    envelope.Id,
+    envelope.ID,
+    topObj.id,
+    topObj.Id,
+    topObj.ID
+  );
+  const rawMessage = pickVal(
+    envelope.message,
+    envelope.Message,
+    envelope.msg,
+    envelope.Msg,
+    envelope.statusMessage,
+    envelope.StatusMessage,
+    topObj.message,
+    topObj.Message,
+    topObj.msg,
+    topObj.Msg
+  );
+  const rawErrorText = pickVal(
+    envelope.error,
+    envelope.Error,
+    envelope.detail,
+    envelope.Detail,
+    envelope.title,
+    envelope.Title,
+    topObj.error,
+    topObj.Error,
+    topObj.detail,
+    topObj.Detail,
+    topObj.title,
+    topObj.Title
+  );
+
+  const msg = rawMessage !== undefined ? String(rawMessage) : '';
+  const errText = rawErrorText !== undefined ? String(rawErrorText) : '';
+  const combinedMsg = msg || errText;
+
+  // Detect new /api/Kiosk/Verify schema (has matched/turnNumber/entryId/ok/success fields)
   const isV2 =
-    typeof parsed.matched === 'boolean' ||
-    parsed.turnNumber !== undefined ||
-    parsed.entryId !== undefined;
-
-  const msg = parsed.message !== undefined && parsed.message !== null ? String(parsed.message) : '';
+    rawMatched !== undefined ||
+    rawTurn !== undefined ||
+    rawEntryId !== undefined ||
+    rawOk !== undefined;
 
   if (isV2) {
-    const matched = Boolean(parsed.matched);
-    const livenessLabel =
-      parsed.livenessLabel !== undefined ? String(parsed.livenessLabel) : undefined;
-    const livenessScore =
-      typeof parsed.livenessScore === 'number' ? parsed.livenessScore : undefined;
-    const compareScore =
-      typeof parsed.compareScore === 'number' ? parsed.compareScore : undefined;
-    const minCompareScore =
-      typeof parsed.minCompareScore === 'number' ? parsed.minCompareScore : undefined;
-    const entryId =
-      typeof parsed.entryId === 'number' ? parsed.entryId : undefined;
+    const turnNumberRaw = cleanTicketStr(rawTurn ?? rawLegacyId ?? rawEntryId);
+    const livenessLabelRaw = pickVal(
+      envelope.livenessLabel,
+      envelope.LivenessLabel,
+      topObj.livenessLabel,
+      topObj.LivenessLabel
+    );
+    const livenessLabel = livenessLabelRaw !== undefined ? String(livenessLabelRaw) : undefined;
+    const livenessScore = toOptionalNum(
+      pickVal(envelope.livenessScore, envelope.LivenessScore, topObj.livenessScore)
+    );
+    const compareScore = toOptionalNum(
+      pickVal(
+        envelope.compareScore,
+        envelope.CompareScore,
+        envelope.similarity,
+        envelope.Similarity,
+        topObj.compareScore
+      )
+    );
+    const minCompareScore = toOptionalNum(
+      pickVal(envelope.minCompareScore, envelope.MinCompareScore, topObj.minCompareScore)
+    );
+    const entryId = toOptionalNum(rawEntryId);
     const nestedQueue =
-      parsed.queueRecord && typeof parsed.queueRecord === 'object'
-        ? (parsed.queueRecord as Record<string, unknown>)
-        : undefined;
-    const queueRecordIdRaw =
-      parsed.queueRecordId ?? nestedQueue?.id ?? nestedQueue?.recordId;
+      unwrapObj(envelope.queueRecord) ??
+      unwrapObj(envelope.QueueRecord) ??
+      unwrapObj(topObj.queueRecord) ??
+      unwrapObj(topObj.QueueRecord) ??
+      undefined;
+    const queueRecordIdRaw = pickVal(
+      envelope.queueRecordId,
+      envelope.QueueRecordId,
+      envelope.recordId,
+      envelope.RecordId,
+      nestedQueue?.id,
+      nestedQueue?.Id,
+      nestedQueue?.recordId,
+      nestedQueue?.RecordId,
+      topObj.queueRecordId
+    );
     const queueRecordId =
-      queueRecordIdRaw !== undefined && queueRecordIdRaw !== null
-        ? String(queueRecordIdRaw)
-        : undefined;
+      queueRecordIdRaw !== undefined ? String(queueRecordIdRaw) : undefined;
     const normalizedQueueRecord = nestedQueue
       ? ({
           ...nestedQueue,
-          id: String(nestedQueue.id ?? nestedQueue.recordId ?? queueRecordId ?? ''),
+          id: String(nestedQueue.id ?? nestedQueue.Id ?? nestedQueue.recordId ?? nestedQueue.RecordId ?? queueRecordId ?? ''),
+          departmentName:
+            nestedQueue.departmentName !== undefined && nestedQueue.departmentName !== null
+              ? String(nestedQueue.departmentName)
+              : undefined,
+          building:
+            nestedQueue.building !== undefined && nestedQueue.building !== null
+              ? String(nestedQueue.building)
+              : undefined,
+          floor:
+            nestedQueue.floor !== undefined && nestedQueue.floor !== null
+              ? String(nestedQueue.floor)
+              : undefined,
+          roomNumber:
+            nestedQueue.roomNumber !== undefined && nestedQueue.roomNumber !== null
+              ? String(nestedQueue.roomNumber)
+              : undefined,
+          companionsCount: Number(nestedQueue.companionsCount ?? 0) || 0,
+          companions: Array.isArray(nestedQueue.companions)
+            ? nestedQueue.companions
+            : [],
         } as VerificationResult['queueRecord'])
       : undefined;
-    const gateOpened =
-      typeof parsed.gateOpened === 'boolean' ? parsed.gateOpened : undefined;
-    const turnNumberRaw =
-      parsed.turnNumber !== undefined && parsed.turnNumber !== null
-        ? String(parsed.turnNumber).replace(/\{/g, '').replace(/\}/g, '').trim()
-        : '';
+    const gateOpened = toOptionalBool(
+      pickVal(
+        envelope.gateOpened,
+        envelope.GateOpened,
+        envelope.gate_opened,
+        topObj.gateOpened,
+        topObj.GateOpened
+      )
+    );
 
-    if (matched) {
+    const isApproved =
+      rawMatched === true ||
+      (rawMatched === undefined &&
+        rawOk !== false &&
+        (hasPositiveApprovalWord(combinedMsg) ||
+          (turnNumberRaw !== '' && turnNumberRaw !== '0' && !hasNegation(combinedMsg))));
+
+    if (isApproved) {
       return {
         kind: 'approved',
-        rawMessage: msg || 'تائید شد',
+        rawMessage: combinedMsg || 'تائید شد',
         displayMessage: 'لطفا وارد شوید و منتظر اعلام نوبت بمانید',
         ticketNumber: turnNumberRaw,
         entryId,
@@ -858,7 +1762,7 @@ export function parseVerificationResponse(rawText: string): VerificationResult {
     }
 
     const isLivenessFail =
-      msg.includes('زنده یا واقعی') ||
+      combinedMsg.includes('زنده یا واقعی') ||
       (livenessLabel !== undefined &&
         livenessLabel.toLowerCase() !== 'real' &&
         livenessLabel.toLowerCase() !== 'live');
@@ -866,7 +1770,7 @@ export function parseVerificationResponse(rawText: string): VerificationResult {
     if (isLivenessFail) {
       return {
         kind: 'liveness_fail',
-        rawMessage: msg,
+        rawMessage: combinedMsg,
         displayMessage: 'عدم تشخیص چهره زنده یا واقعی',
         ticketNumber: '',
         livenessLabel,
@@ -879,8 +1783,8 @@ export function parseVerificationResponse(rawText: string): VerificationResult {
 
     return {
       kind: 'mismatch_fail',
-      rawMessage: msg,
-      displayMessage: 'عدم تطابق چهره و تصویر مدرک',
+      rawMessage: combinedMsg,
+      displayMessage: combinedMsg || 'عدم تطابق چهره و تصویر مدرک',
       ticketNumber: '',
       livenessLabel,
       livenessScore,
@@ -890,8 +1794,8 @@ export function parseVerificationResponse(rawText: string): VerificationResult {
     };
   }
 
-  // Legacy /ImageUpload/upload schema
-  if (parsed.message === undefined || parsed.message === null) {
+  // Legacy /ImageUpload/upload schema (camelCase or PascalCase)
+  if (!combinedMsg && rawLegacyId === undefined) {
     return {
       kind: 'invalid_json',
       rawMessage: rawText,
@@ -900,21 +1804,20 @@ export function parseVerificationResponse(rawText: string): VerificationResult {
     };
   }
 
-  if (msg.includes('تائید') || msg.includes('تایید')) {
-    const rawId = parsed.id !== undefined && parsed.id !== null ? String(parsed.id) : '';
-    const nobat = rawId.replace(/\{/g, '').replace(/\}/g, '').trim();
+  const nobat = cleanTicketStr(rawLegacyId);
+  if (hasPositiveApprovalWord(combinedMsg) || (!combinedMsg && nobat !== '' && nobat !== '0')) {
     return {
       kind: 'approved',
-      rawMessage: msg,
+      rawMessage: combinedMsg || 'تائید شد',
       displayMessage: 'لطفا وارد شوید و منتظر اعلام نوبت بمانید',
       ticketNumber: nobat,
     };
   }
 
-  if (msg.includes('زنده یا واقعی')) {
+  if (combinedMsg.includes('زنده یا واقعی')) {
     return {
       kind: 'liveness_fail',
-      rawMessage: msg,
+      rawMessage: combinedMsg,
       displayMessage: 'عدم تشخیص چهره زنده یا واقعی',
       ticketNumber: '',
     };
@@ -922,8 +1825,8 @@ export function parseVerificationResponse(rawText: string): VerificationResult {
 
   return {
     kind: 'mismatch_fail',
-    rawMessage: msg,
-    displayMessage: 'عدم تطابق چهره و تصویر مدرک',
+    rawMessage: combinedMsg,
+    displayMessage: combinedMsg || 'عدم تطابق چهره و تصویر مدرک',
     ticketNumber: '',
   };
 }
@@ -1628,5 +2531,555 @@ export function mergeWindowsRuntimeOverrides(
 
   return next;
 }
+
+export interface VideoInputDescriptor {
+  deviceId: string;
+  label: string;
+  groupId?: string;
+}
+
+export interface DualCameraSelection {
+  faceDevice: VideoInputDescriptor | null;
+  madrakDevice: VideoInputDescriptor | null;
+  autoDetectedLabels: boolean;
+  cameraCount: number;
+}
+
+/**
+ * Automatically identifies:
+ * 1) Tablet built-in front camera for visitor face capture
+ * 2) External connected USB webcam for National ID / document scanning
+ * Falls back cleanly to configured faceCameraIndex / madrakCameraIndex when labels are ambiguous.
+ */
+export function selectDualKioskCameras(
+  devices: VideoInputDescriptor[],
+  indices: {
+    faceCameraIndex?: number;
+    madrakCameraIndex?: number;
+    swapDualCameras?: boolean;
+  } = {}
+): DualCameraSelection {
+  const realCams = devices.filter((d) => Boolean(d.deviceId));
+  const nonVirtual = realCams.filter(
+    (d) => !/\b(obs|virtual|snap camera|manycam|droidcam|ndi)\b/i.test(d.label || '')
+  );
+  const pool = nonVirtual.length > 0 ? nonVirtual : realCams;
+
+  if (pool.length === 0) {
+    return {
+      faceDevice: null,
+      madrakDevice: null,
+      autoDetectedLabels: false,
+      cameraCount: 0,
+    };
+  }
+
+  const faceIdxFallback = Math.max(0, Math.min(pool.length - 1, indices.faceCameraIndex ?? 0));
+  if (pool.length === 1) {
+    return {
+      faceDevice: pool[0],
+      madrakDevice: null,
+      autoDetectedLabels: false,
+      cameraCount: 1,
+    };
+  }
+
+  const scoreForFace = (label: string): number => {
+    const l = (label || '').toLowerCase();
+    let score = 0;
+    if (/(front|user|integrated|built[- ]?in|internal|surface|laptop|easycamera|ir camera|realtek|chicony|sunplus)/.test(l)) {
+      score += 4;
+    }
+    if (/(usb|usb2\.0|uvc|external|logitech|a4tech|genius|c270|c920|hd pro|document|scanner|rear|back|world|environment)/.test(l)) {
+      score -= 4;
+    }
+    return score;
+  };
+
+  const scoreForMadrak = (label: string): number => {
+    const l = (label || '').toLowerCase();
+    let score = 0;
+    if (/(usb|usb2\.0|uvc|external|logitech|a4tech|genius|c270|c920|hd pro|document|scanner)/.test(l)) {
+      score += 4;
+    }
+    if (/(rear|back|world|environment)/.test(l)) {
+      score += 2;
+    }
+    if (/(front|user|integrated|built[- ]?in|internal|surface|laptop|easycamera|ir camera)/.test(l)) {
+      score -= 4;
+    }
+    return score;
+  };
+
+  const labeledCount = pool.filter((d) => Boolean((d.label || '').trim())).length;
+  const faceScores = pool.map((d) => scoreForFace(d.label));
+  const madrakScores = pool.map((d) => scoreForMadrak(d.label));
+  const hasClearLabelSignal =
+    labeledCount >= 2 &&
+    (faceScores.some((s) => s !== 0) || madrakScores.some((s) => s !== 0));
+
+  let faceIdx = faceIdxFallback;
+  let madrakIdx =
+    indices.madrakCameraIndex !== undefined &&
+    indices.madrakCameraIndex >= 0 &&
+    indices.madrakCameraIndex < pool.length &&
+    indices.madrakCameraIndex !== faceIdx
+      ? indices.madrakCameraIndex
+      : faceIdx === 0
+        ? 1
+        : 0;
+
+  if (hasClearLabelSignal) {
+    let bestPairScore = -Infinity;
+    for (let f = 0; f < pool.length; f++) {
+      for (let m = 0; m < pool.length; m++) {
+        if (f === m) continue;
+        // Slight tie-breaker toward configured indices when scores match
+        const idxBias =
+          (f === faceIdxFallback ? 0.5 : 0) +
+          (m === indices.madrakCameraIndex ? 0.5 : 0);
+        const total = faceScores[f] + madrakScores[m] + idxBias;
+        if (total > bestPairScore) {
+          bestPairScore = total;
+          faceIdx = f;
+          madrakIdx = m;
+        }
+      }
+    }
+  }
+
+  const chosenFace = pool[faceIdx] ?? null;
+  const chosenMadrak = pool[madrakIdx] ?? null;
+  if (indices.swapDualCameras && chosenFace && chosenMadrak) {
+    return {
+      faceDevice: chosenMadrak,
+      madrakDevice: chosenFace,
+      autoDetectedLabels: hasClearLabelSignal,
+      cameraCount: pool.length,
+    };
+  }
+
+  return {
+    faceDevice: chosenFace,
+    madrakDevice: chosenMadrak,
+    autoDetectedLabels: hasClearLabelSignal,
+    cameraCount: pool.length,
+  };
+}
+
+export type FaceGuidanceHint =
+  | 'no_face'
+  | 'move_left'
+  | 'move_right'
+  | 'move_up'
+  | 'move_down'
+  | 'come_closer'
+  | 'too_close'
+  | 'hold_still'
+  | 'low_light'
+  | 'ready';
+
+export interface FaceQualityCheck {
+  passed: boolean;
+  hasFace: boolean;
+  isCentered: boolean;
+  isSharp: boolean;
+  isWellLit: boolean;
+  hint: FaceGuidanceHint;
+  hintTextFa: string;
+  faceRect: FaceRect | null;
+  sharpness: number;
+  meanBrightness: number;
+}
+
+const FACE_HINT_TEXT: Record<FaceGuidanceHint, string> = {
+  no_face: 'لطفاً مقابل دوربین در مرکز کادر بایستید',
+  move_left: 'کمی به سمت چپ حرکت کنید تا چهره در مرکز کادر قرار گیرد',
+  move_right: 'کمی به سمت راست حرکت کنید تا چهره در مرکز کادر قرار گیرد',
+  move_up: 'کمی سر خود را بالاتر بگیرید یا صاف بایستید',
+  move_down: 'کمی سر خود را پایین‌تر بیاورید',
+  come_closer: 'لطفاً کمی به دوربین نزدیک‌تر بیایید',
+  too_close: 'کمی عقب‌تر بروید تا تمام چهره داخل کادر باشد',
+  hold_still: 'تصویر کمی تار است — لطفاً لحظه‌ای ثابت بمانید',
+  low_light: 'نور مناسب نیست یا لنز دوربین پوشانده شده است',
+  ready: 'چهره به‌خوبی شناسایی شد — لطفاً ثابت بمانید',
+};
+
+/**
+ * Pure offline RGBA pixel quality + face presence + centering analyzer.
+ * Ensures the kiosk waits patiently on detecting_face until a real centered, sharp, well-lit face is present.
+ */
+export function analyzeFaceFrameData(
+  rgba: ArrayLike<number>,
+  width: number,
+  height: number,
+  threshold = 50,
+  nativeFaceBox?: FaceRect | null
+): FaceQualityCheck {
+  const safeW = Math.max(16, Math.trunc(width));
+  const safeH = Math.max(16, Math.trunc(height));
+  const totalPixels = safeW * safeH;
+  if (rgba.length < totalPixels * 4) {
+    return {
+      passed: false,
+      hasFace: false,
+      isCentered: false,
+      isSharp: false,
+      isWellLit: false,
+      hint: 'no_face',
+      hintTextFa: FACE_HINT_TEXT.no_face,
+      faceRect: null,
+      sharpness: 0,
+      meanBrightness: 0,
+    };
+  }
+
+  const luma = new Float32Array(totalPixels);
+  let brightnessSum = 0;
+
+  let skinCount = 0;
+  let skinMinX = safeW;
+  let skinMaxX = 0;
+  let skinMinY = safeH;
+  let skinMaxY = 0;
+  let skinSumX = 0;
+  let skinSumY = 0;
+
+  for (let y = 0; y < safeH; y++) {
+    for (let x = 0; x < safeW; x++) {
+      const p = (y * safeW + x) * 4;
+      const r = rgba[p];
+      const g = rgba[p + 1];
+      const b = rgba[p + 2];
+      const yVal = 0.299 * r + 0.587 * g + 0.114 * b;
+      luma[y * safeW + x] = yVal;
+      brightnessSum += yVal;
+
+      // YCbCr skin chrominance band (robust across indoor courthouse lighting)
+      const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+      const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+      if (yVal > 45 && cb >= 77 && cb <= 129 && cr >= 133 && cr <= 176 && r > g && r > b) {
+        skinCount++;
+        skinSumX += x;
+        skinSumY += y;
+        if (x < skinMinX) skinMinX = x;
+        if (x > skinMaxX) skinMaxX = x;
+        if (y < skinMinY) skinMinY = y;
+        if (y > skinMaxY) skinMaxY = y;
+      }
+    }
+  }
+
+  const meanBrightness = Math.round((brightnessSum / totalPixels) * 10) / 10;
+  const isWellLit = meanBrightness >= 24 && meanBrightness <= 246;
+
+  // Resolve face bounding box (prefer native Shape Detection API FaceDetector if available)
+  let faceRect: FaceRect | null = null;
+  if (nativeFaceBox && nativeFaceBox.width > 10 && nativeFaceBox.height > 10) {
+    faceRect = nativeFaceBox;
+  } else {
+    const skinRatio = skinCount / totalPixels;
+    if (skinRatio >= 0.025 && skinRatio <= 0.72 && skinMaxX > skinMinX && skinMaxY > skinMinY) {
+      // Tighten around centroid to avoid outlier background warm pixels
+      const cx = skinSumX / skinCount;
+      const cy = skinSumY / skinCount;
+      const rawW = skinMaxX - skinMinX + 1;
+      const rawH = skinMaxY - skinMinY + 1;
+      const clampedW = Math.min(rawW, Math.round(safeW * 0.68));
+      const clampedH = Math.min(rawH, Math.round(safeH * 0.78));
+      const rx = Math.max(0, Math.min(safeW - clampedW, Math.round(cx - clampedW / 2)));
+      const ry = Math.max(0, Math.min(safeH - clampedH, Math.round(cy - clampedH / 2)));
+
+      // Check internal facial luminance variance (distinguishes real face features from flat beige wall)
+      let fSum = 0;
+      let fSqSum = 0;
+      let fSamples = 0;
+      for (let fy = ry; fy < ry + clampedH; fy++) {
+        for (let fx = rx; fx < rx + clampedW; fx++) {
+          const val = luma[fy * safeW + fx];
+          fSum += val;
+          fSqSum += val * val;
+          fSamples++;
+        }
+      }
+      const fMean = fSamples > 0 ? fSum / fSamples : 0;
+      const fStdDev =
+        fSamples > 0 ? Math.sqrt(Math.max(0, fSqSum / fSamples - fMean * fMean)) : 0;
+      if (fStdDev >= 11) {
+        faceRect = { x: rx, y: ry, width: clampedW, height: clampedH };
+      }
+    }
+  }
+
+  // Laplacian sharpness inside face bounding box (or center 50% if no face box yet)
+  const sx = faceRect ? Math.max(1, Math.trunc(faceRect.x)) : Math.max(1, Math.trunc(safeW * 0.25));
+  const sy = faceRect ? Math.max(1, Math.trunc(faceRect.y)) : Math.max(1, Math.trunc(safeH * 0.2));
+  const ex = faceRect
+    ? Math.min(safeW - 2, Math.trunc(faceRect.x + faceRect.width))
+    : Math.min(safeW - 2, Math.trunc(safeW * 0.75));
+  const ey = faceRect
+    ? Math.min(safeH - 2, Math.trunc(faceRect.y + faceRect.height))
+    : Math.min(safeH - 2, Math.trunc(safeH * 0.8));
+
+  let lapSum = 0;
+  let lapCount = 0;
+  for (let y = sy; y <= ey; y++) {
+    for (let x = sx; x <= ex; x++) {
+      const idx = y * safeW + x;
+      const lap = Math.abs(
+        -4 * luma[idx] + luma[idx - 1] + luma[idx + 1] + luma[idx - safeW] + luma[idx + safeW]
+      );
+      lapSum += lap;
+      lapCount++;
+    }
+  }
+  const sharpness = Math.round((lapSum / Math.max(1, lapCount)) * 10) / 10;
+  const isSharp = sharpness >= 5.0;
+
+  if (!isWellLit) {
+    return {
+      passed: false,
+      hasFace: false,
+      isCentered: false,
+      isSharp,
+      isWellLit: false,
+      hint: 'low_light',
+      hintTextFa: FACE_HINT_TEXT.low_light,
+      faceRect,
+      sharpness,
+      meanBrightness,
+    };
+  }
+
+  if (!faceRect) {
+    return {
+      passed: false,
+      hasFace: false,
+      isCentered: false,
+      isSharp,
+      isWellLit,
+      hint: 'no_face',
+      hintTextFa: FACE_HINT_TEXT.no_face,
+      faceRect: null,
+      sharpness,
+      meanBrightness,
+    };
+  }
+
+  const areaRatio = (faceRect.width * faceRect.height) / totalPixels;
+  if (areaRatio < 0.03) {
+    return {
+      passed: false,
+      hasFace: true,
+      isCentered: false,
+      isSharp,
+      isWellLit,
+      hint: 'come_closer',
+      hintTextFa: FACE_HINT_TEXT.come_closer,
+      faceRect,
+      sharpness,
+      meanBrightness,
+    };
+  }
+  if (areaRatio > 0.65) {
+    return {
+      passed: false,
+      hasFace: true,
+      isCentered: false,
+      isSharp,
+      isWellLit,
+      hint: 'too_close',
+      hintTextFa: FACE_HINT_TEXT.too_close,
+      faceRect,
+      sharpness,
+      meanBrightness,
+    };
+  }
+
+  // Scale Root.cs threshold (baseline 640x480) to analyzed frame resolution
+  const scaledThresholdX = Math.max(10, (threshold / 640) * safeW);
+  const scaledThresholdY = Math.max(10, (threshold / 480) * safeH);
+  const faceCx = faceRect.x + faceRect.width / 2;
+  const faceCy = faceRect.y + faceRect.height / 2;
+  const dx = faceCx - safeW / 2;
+  const dy = faceCy - safeH / 2;
+
+  const isCentered =
+    Math.abs(dx) <= scaledThresholdX && Math.abs(dy) <= scaledThresholdY;
+
+  if (!isCentered) {
+    const hint: FaceGuidanceHint =
+      Math.abs(dx) >= Math.abs(dy)
+        ? dx > 0
+          ? 'move_left'
+          : 'move_right'
+        : dy > 0
+          ? 'move_up'
+          : 'move_down';
+    return {
+      passed: false,
+      hasFace: true,
+      isCentered: false,
+      isSharp,
+      isWellLit,
+      hint,
+      hintTextFa: FACE_HINT_TEXT[hint],
+      faceRect,
+      sharpness,
+      meanBrightness,
+    };
+  }
+
+  if (!isSharp) {
+    return {
+      passed: false,
+      hasFace: true,
+      isCentered: true,
+      isSharp: false,
+      isWellLit,
+      hint: 'hold_still',
+      hintTextFa: FACE_HINT_TEXT.hold_still,
+      faceRect,
+      sharpness,
+      meanBrightness,
+    };
+  }
+
+  return {
+    passed: true,
+    hasFace: true,
+    isCentered: true,
+    isSharp: true,
+    isWellLit: true,
+    hint: 'ready',
+    hintTextFa: FACE_HINT_TEXT.ready,
+    faceRect,
+    sharpness,
+    meanBrightness,
+  };
+}
+
+export interface DocumentSlotAnalysis {
+  detected: boolean;
+  diffScore: number;
+  coverage: number;
+  sharpness: number;
+}
+
+/**
+ * Compares live USB document webcam frame against the empty tray baseline
+ * (parallels ColorSignatureClassifier.AbsDiff + Coverage + Sharpness).
+ */
+export function analyzeDocumentSlotFrame(
+  currentRgba: ArrayLike<number>,
+  baselineRgba: ArrayLike<number>,
+  width: number,
+  height: number
+): DocumentSlotAnalysis {
+  const safeW = Math.max(16, Math.trunc(width));
+  const safeH = Math.max(16, Math.trunc(height));
+  const totalPixels = safeW * safeH;
+  if (currentRgba.length < totalPixels * 4 || baselineRgba.length < totalPixels * 4) {
+    return { detected: false, diffScore: 0, coverage: 0, sharpness: 0 };
+  }
+
+  const gray = new Float32Array(totalPixels);
+  let diffSum = 0;
+  let changedPixels = 0;
+
+  for (let i = 0; i < totalPixels; i++) {
+    const p = i * 4;
+    const curLuma = 0.299 * currentRgba[p] + 0.587 * currentRgba[p + 1] + 0.114 * currentRgba[p + 2];
+    const baseLuma = 0.299 * baselineRgba[p] + 0.587 * baselineRgba[p + 1] + 0.114 * baselineRgba[p + 2];
+    gray[i] = curLuma;
+    const diff = Math.abs(curLuma - baseLuma);
+    diffSum += diff;
+    if (diff > 24) changedPixels++;
+  }
+
+  let lapSum = 0;
+  let lapCount = 0;
+  for (let y = 1; y < safeH - 1; y++) {
+    for (let x = 1; x < safeW - 1; x++) {
+      const idx = y * safeW + x;
+      const lap = Math.abs(
+        -4 * gray[idx] + gray[idx - 1] + gray[idx + 1] + gray[idx - safeW] + gray[idx + safeW]
+      );
+      lapSum += lap;
+      lapCount++;
+    }
+  }
+
+  const diffScore = Math.round((diffSum / totalPixels) * 10) / 10;
+  const coverage = Math.round((changedPixels / totalPixels) * 1000) / 1000;
+  const sharpness = Math.round((lapSum / Math.max(1, lapCount)) * 10) / 10;
+
+  return {
+    detected: diffScore >= 12 && coverage >= 0.08 && coverage <= 0.96 && sharpness >= 4.5,
+    diffScore,
+    coverage,
+    sharpness,
+  };
+}
+
+export type CameraRotationDeg = 0 | 90 | 180 | 270;
+
+/**
+ * Normalizes any hardware rotation setting (e.g. -90, 90, 180, 270, 360)
+ * into a canonical clockwise angle 0 | 90 | 180 | 270.
+ */
+export function normalizeCameraRotationDeg(deg: number | undefined): CameraRotationDeg {
+  if (typeof deg !== 'number' || !Number.isFinite(deg)) return 0;
+  const snapped = Math.round(deg / 90) * 90;
+  const mod = ((snapped % 360) + 360) % 360;
+  if (mod === 90) return 90;
+  if (mod === 180) return 180;
+  if (mod === 270) return 270;
+  return 0;
+}
+
+/**
+ * Steps a camera rotation by +90° or -90° at runtime.
+ */
+export function rotateCameraStep90(
+  currentDeg: number | undefined,
+  delta: 90 | -90 = 90
+): CameraRotationDeg {
+  return normalizeCameraRotationDeg(normalizeCameraRotationDeg(currentDeg) + delta);
+}
+
+/**
+ * Returns Tailwind classes to render a live <video> element rotated cleanly without inline styles.
+ */
+export function getCameraVideoRotationClasses(
+  degInput: number | undefined,
+  mode: 'cover-fullscreen' | 'contain-frame'
+): string {
+  const deg = normalizeCameraRotationDeg(degInput);
+  if (mode === 'cover-fullscreen') {
+    switch (deg) {
+      case 90:
+        return 'h-[100vw] w-[100dvh] max-w-none shrink-0 rotate-90 object-cover';
+      case 180:
+        return 'h-full w-full rotate-180 object-cover';
+      case 270:
+        return 'h-[100vw] w-[100dvh] max-w-none shrink-0 rotate-[270deg] object-cover';
+      default:
+        return 'h-full w-full object-cover';
+    }
+  }
+
+  switch (deg) {
+    case 90:
+      return 'h-full w-full object-contain rotate-90 scale-75';
+    case 180:
+      return 'h-full w-full object-contain rotate-180';
+    case 270:
+      return 'h-full w-full object-contain rotate-[270deg] scale-75';
+    default:
+      return 'h-full w-full object-contain';
+  }
+}
+
 
 

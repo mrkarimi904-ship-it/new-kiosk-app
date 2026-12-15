@@ -3,18 +3,24 @@ import {
   buildKioskBranchesUrl,
   buildKioskCompareUrl,
   buildKioskConfigUrl,
+  buildKioskFast1Url,
+  buildKioskFast2Url,
+  buildKioskFastEntryUrl,
   buildKioskHealthUrl,
   buildKioskLivenessUrl,
   buildKioskPreRegisterUrl,
   buildKioskQueueUrl,
   buildKioskTrafficEntryUrl,
   buildKioskTrafficModeUrl,
+  buildKioskVerifyUrl,
   buildOpenGateUrl,
   buildUploadUrl,
   classifyDocumentSignature,
   computeFrameHistogramSimilarity,
   getTrafficModeDefaults,
+  hasExplicitTrafficModeField,
   matchDocumentLayoutFeatures,
+  normalizeApiBase,
   normalizeKioskBranch,
   normalizeTrafficModeResponse,
   parseTrafficEntryResponse,
@@ -81,6 +87,36 @@ export function dataUrlToBlob(dataUrl: string): Blob {
   return new Blob([bytes], { type: mime });
 }
 
+// Cache last working TrafficMode endpoint per API base + gateNumber to keep 3s polls single-request
+const workingTrafficModeEndpointCache = new Map<string, { url: string; requireExplicitKey: boolean }>();
+let localFast2TurnSequence = 2000;
+
+function parseJsonFlexible<T>(rawBody?: string): T | undefined {
+  if (!rawBody) return undefined;
+  const cleaned = rawBody.replace(/^\uFEFF/, '').trim();
+  if (!cleaned) return undefined;
+  try {
+    let parsed: unknown = JSON.parse(cleaned);
+    // Unwrap double-serialized JSON strings (e.g. "\"{\\\"kioskTrafficMode\\\":\\\"fast_2\\\"}\"")
+    if (typeof parsed === 'string') {
+      const inner = parsed.replace(/^\uFEFF/, '').trim();
+      if (
+        (inner.startsWith('{') && inner.endsWith('}')) ||
+        (inner.startsWith('[') && inner.endsWith(']'))
+      ) {
+        try {
+          parsed = JSON.parse(inner);
+        } catch {
+          // Keep original string value
+        }
+      }
+    }
+    return parsed as T;
+  } catch {
+    return undefined;
+  }
+}
+
 async function proxyJsonRequest<T>(params: {
   url: string;
   method: 'GET' | 'POST' | 'PUT';
@@ -106,7 +142,7 @@ async function proxyJsonRequest<T>(params: {
         error: json.error || `HTTP ${json.status ?? res.status}`,
       };
     }
-    const rawTrimmed = (json.body || '').trim().toLowerCase();
+    const rawTrimmed = (json.body || '').replace(/^\uFEFF/, '').trim().toLowerCase();
     if (rawTrimmed.startsWith('<!doctype html') || rawTrimmed.startsWith('<html')) {
       return {
         ok: false,
@@ -115,12 +151,7 @@ async function proxyJsonRequest<T>(params: {
         error: 'اندپوینت در بک‌اند پیاده‌سازی نشده است (پاسخ HTML دریافت شد)',
       };
     }
-    let parsed: T | undefined;
-    try {
-      parsed = json.body ? (JSON.parse(json.body) as T) : undefined;
-    } catch {
-      // Leave parsed undefined if non-JSON
-    }
+    const parsed = parseJsonFlexible<T>(json.body);
     return {
       ok: true,
       status: json.status ?? 200,
@@ -173,65 +204,94 @@ export async function fetchKioskTrafficMode(
   rawBody?: string;
   error?: string;
 }> {
-  const url = buildKioskTrafficModeUrl(config);
+  const primaryUrl = buildKioskTrafficModeUrl(config);
   const fallback = getTrafficModeDefaults(config.trafficMode || 'normal', config.gateNumber);
 
   if (config.executionMode === 'simulation') {
     return {
-      url,
+      url: primaryUrl,
       ok: true,
       data: fallback,
       rawBody: JSON.stringify(fallback, null, 2),
     };
   }
 
-  const res = await proxyJsonRequest<Record<string, unknown>>({ url, method: 'GET' });
-  if (res.ok && res.data && typeof res.data === 'object') {
+  const base = normalizeApiBase(config);
+  const gn = encodeURIComponent(config.gateNumber.trim() || '1');
+  const cacheKey = `${base}|${gn}`;
+
+  const candidates: Array<{ url: string; requireExplicitKey: boolean }> = [
+    { url: primaryUrl, requireExplicitKey: false },
+    { url: `${base}/api/Kiosk/TrafficMode?gn=${gn}`, requireExplicitKey: false },
+    { url: `${base}/api/Kiosk/TrafficMode/${gn}`, requireExplicitKey: false },
+    { url: `${base}/api/Kiosk/TrafficMode`, requireExplicitKey: false },
+    { url: `${buildKioskConfigUrl(config)}?gateNumber=${gn}`, requireExplicitKey: true },
+    { url: buildKioskConfigUrl(config), requireExplicitKey: true },
+  ];
+
+  const cached = workingTrafficModeEndpointCache.get(cacheKey);
+  const orderedCandidates = cached
+    ? [cached, ...candidates.filter((c) => c.url !== cached.url)]
+    : candidates;
+
+  let lastError = '';
+  let lastRawBody: string | undefined;
+
+  for (const candidate of orderedCandidates) {
+    const res = await proxyJsonRequest<unknown>({ url: candidate.url, method: 'GET' });
+    if (!res.ok) {
+      lastError = res.error || `HTTP ${res.status}`;
+      lastRawBody = res.rawBody;
+      // Network unreachable: do not spam 5 more endpoints on the same unreachable host
+      if (res.status === 0 || res.status === 502 || res.status === 504) {
+        break;
+      }
+      if (cached && cached.url === candidate.url) {
+        workingTrafficModeEndpointCache.delete(cacheKey);
+      }
+      continue;
+    }
+
+    const payloadCandidate: unknown =
+      res.data !== undefined
+        ? res.data
+        : res.rawBody && res.rawBody.replace(/^\uFEFF/, '').trim()
+          ? res.rawBody.replace(/^\uFEFF/, '').trim()
+          : undefined;
+
+    if (payloadCandidate === undefined || payloadCandidate === null || payloadCandidate === '') {
+      continue;
+    }
+
+    if (
+      candidate.requireExplicitKey &&
+      !hasExplicitTrafficModeField(payloadCandidate, config.gateNumber)
+    ) {
+      continue;
+    }
+
+    workingTrafficModeEndpointCache.set(cacheKey, candidate);
     return {
-      url,
+      url: candidate.url,
       ok: true,
-      data: normalizeTrafficModeResponse(res.data, config.gateNumber),
+      data: normalizeTrafficModeResponse(payloadCandidate, config.gateNumber),
       rawBody: res.rawBody,
     };
   }
 
-  // Compatibility fallback: some dad_back versions expose kioskTrafficMode inside GET /api/Kiosk/Config
-  const configUrl = `${buildKioskConfigUrl(config)}?gateNumber=${encodeURIComponent(
-    config.gateNumber.trim() || '1'
-  )}`;
-  const cfgRes = await proxyJsonRequest<Record<string, unknown>>({
-    url: configUrl,
-    method: 'GET',
-  });
-  if (
-    cfgRes.ok &&
-    cfgRes.data &&
-    typeof cfgRes.data === 'object' &&
-    (cfgRes.data.kioskTrafficMode !== undefined ||
-      cfgRes.data.trafficMode !== undefined ||
-      cfgRes.data.modeCode !== undefined)
-  ) {
-    return {
-      url: configUrl,
-      ok: true,
-      data: normalizeTrafficModeResponse(cfgRes.data, config.gateNumber),
-      rawBody: cfgRes.rawBody,
-    };
-  }
-
   return {
-    url,
+    url: primaryUrl,
     ok: false,
     data: fallback,
-    rawBody: res.rawBody,
-    error: res.error || `HTTP ${res.status}`,
+    rawBody: lastRawBody,
+    error: lastError || 'خطا در دریافت نوع تردد از سرور',
   };
 }
 
 /**
- * POST /api/Kiosk/TrafficEntry
- * Registers a fast_1 (face capture only) or fast_2 (touch button only) entry,
- * issuing a turn ticket and gate opening relay instruction.
+ * Registers a fast_1 (face capture only) or fast_2 (touch button only) entry:
+ * - fast_1 primary: POST /api/Kiosk/Fast1?gn={gateNumber} (multipart file1 -> JSON faceImageBase64 -> FastEntry -> Verify -> TrafficEntry)
+ * - fast_2 primary: POST /api/Kiosk/Fast2?gn={gateNumber} (JSON { gn } -> FastEntry -> TrafficEntry -> Verify -> OpenGate fallback)
  */
 export async function submitKioskTrafficEntry(
   config: GateConfig,
@@ -243,14 +303,20 @@ export async function submitKioskTrafficEntry(
   rawBody?: string;
   error?: string;
 }> {
-  const url = buildKioskTrafficEntryUrl(config);
+  const modeCode = payload.trafficMode === 'fast_1' ? 1 : 2;
+  const gn = payload.gateNumber || Number.parseInt(config.gateNumber, 10) || 1;
+  const effectiveConfig = { ...config, gateNumber: String(gn) };
+  const primaryEndpointUrl =
+    payload.trafficMode === 'fast_1'
+      ? buildKioskFast1Url(effectiveConfig)
+      : buildKioskFast2Url(effectiveConfig);
 
   if (config.executionMode === 'simulation') {
     await new Promise((r) => setTimeout(r, payload.trafficMode === 'fast_1' ? 520 : 320));
 
     if (config.simulationOutcome === 'network_error') {
       return {
-        url,
+        url: primaryEndpointUrl,
         ok: false,
         error: 'خطا در ارتباط با سرور',
       };
@@ -258,7 +324,7 @@ export async function submitKioskTrafficEntry(
 
     if (payload.trafficMode === 'fast_1' && config.simulationOutcome === 'liveness_fail') {
       return {
-        url,
+        url: primaryEndpointUrl,
         ok: false,
         rawBody: JSON.stringify({ ok: false, message: 'عدم تشخیص چهره زنده یا واقعی' }),
         error: 'عدم تشخیص چهره زنده یا واقعی',
@@ -266,7 +332,6 @@ export async function submitKioskTrafficEntry(
     }
 
     const turnNumber = Math.floor(1000 + Math.random() * 899);
-    const gateNum = payload.gateNumber || 1;
     const now = new Date();
     const pad = (n: number) => (n < 10 ? `0${n}` : String(n));
     const printedAt = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(
@@ -282,7 +347,7 @@ export async function submitKioskTrafficEntry(
       shouldPrintTicket: true,
       shouldOpenGate: true,
       relayIp: '192.168.2.226',
-      relayNum: gateNum,
+      relayNum: gn,
       printedAt,
     };
 
@@ -290,7 +355,7 @@ export async function submitKioskTrafficEntry(
       id: `gq-${turnNumber}`,
       entryId: turnNumber,
       turnNumber,
-      gateNumber: gateNum,
+      gateNumber: gn,
       status: 'waiting',
       trafficMode: payload.trafficMode,
       companionsCount: 0,
@@ -301,35 +366,334 @@ export async function submitKioskTrafficEntry(
     simulatedQueueStore.set(String(turnNumber), queueRecord);
 
     return {
-      url,
+      url: primaryEndpointUrl,
       ok: true,
       data: simResponse,
       rawBody: JSON.stringify(simResponse, null, 2),
     };
   }
 
-  const res = await proxyJsonRequest<Record<string, unknown>>({
-    url,
-    method: 'POST',
-    body: payload,
-  });
+  const parseEntryResult = (
+    usedUrl: string,
+    res: { ok: boolean; data?: unknown; rawBody?: string; error?: string }
+  ): {
+    url: string;
+    ok: boolean;
+    data?: KioskTrafficEntryResponse;
+    rawBody?: string;
+    error?: string;
+  } => {
+    let rawObj: Record<string, unknown> = {
+      ok: true,
+      trafficMode: payload.trafficMode,
+      shouldOpenGate: true,
+    };
+    if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
+      rawObj = res.data as Record<string, unknown>;
+    } else if (typeof res.data === 'number' || typeof res.data === 'string') {
+      rawObj = { ok: true, id: res.data, trafficMode: payload.trafficMode };
+    } else if (res.rawBody && res.rawBody.replace(/^\uFEFF/, '').trim()) {
+      rawObj = {
+        ok: true,
+        id: res.rawBody.replace(/^\uFEFF/, '').trim(),
+        trafficMode: payload.trafficMode,
+      };
+    }
 
-  if (res.ok && res.data && typeof res.data === 'object') {
-    const parsed = parseTrafficEntryResponse(res.data);
+    const parsed = parseTrafficEntryResponse(rawObj);
     return {
-      url,
+      url: usedUrl,
       ok: parsed.ok,
-      data: parsed,
+      data: {
+        ...parsed,
+        trafficMode: payload.trafficMode,
+      },
       rawBody: res.rawBody,
       error: parsed.ok ? undefined : parsed.message || 'ثبت تردد سریع ناموفق بود',
     };
+  };
+
+  const isRetryableMismatch = (status: number) =>
+    status === 400 || status === 404 || status === 405 || status === 415 || status === 422;
+
+  const isNetworkDown = (status: number) => status === 0 || status === 502 || status === 504;
+
+  const postMultipartFace = async (
+    targetUrl: string,
+    faceBlob: Blob,
+    includeLegacyFilesArray = false
+  ): Promise<{ ok: boolean; status: number; data?: unknown; rawBody?: string; error?: string }> => {
+    try {
+      const form = new FormData();
+      form.append('file1', faceBlob, 'face1.jpg');
+      if (includeLegacyFilesArray) {
+        form.append('files', faceBlob, 'face1.jpg');
+        form.append('files', faceBlob, 'face2.jpg');
+      }
+      const res = await fetch('/api/proxy/upload', {
+        method: 'POST',
+        headers: { 'x-target-url': targetUrl },
+        body: form,
+      });
+      const text = await res.text();
+      const trimmed = text.replace(/^\uFEFF/, '').trim().toLowerCase();
+      const isHtml = trimmed.startsWith('<!doctype html') || trimmed.startsWith('<html');
+      if (!res.ok || isHtml) {
+        return {
+          ok: false,
+          status: isHtml ? 404 : res.status,
+          rawBody: text,
+          error: isHtml ? 'اندپوینت در بک‌اند یافت نشد (HTML)' : `HTTP ${res.status}`,
+        };
+      }
+      return {
+        ok: true,
+        status: res.status,
+        data: parseJsonFlexible<unknown>(text),
+        rawBody: text,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        error: err instanceof Error ? err.message : 'خطا در ارتباط با سرور',
+      };
+    }
+  };
+
+  const fastEntryUrl = buildKioskFastEntryUrl(effectiveConfig);
+  const legacyTrafficEntryUrl = buildKioskTrafficEntryUrl(effectiveConfig);
+  const smartVerifyUrl = buildKioskVerifyUrl(effectiveConfig);
+
+  // =========================================================================
+  // FAST_1 FLOW: POST /api/Kiosk/Fast1?gn={gn} (multipart file1 -> JSON -> FastEntry -> Verify -> TrafficEntry)
+  // =========================================================================
+  if (payload.trafficMode === 'fast_1') {
+    const cleanBase64 = (payload.faceImageBase64 || '').replace(/^data:image\/[a-z+]+;base64,/i, '');
+    const faceDataUrl = cleanBase64 ? `data:image/jpeg;base64,${cleanBase64}` : '';
+    let faceBlob: Blob | null = null;
+    if (faceDataUrl) {
+      try {
+        faceBlob = dataUrlToBlob(faceDataUrl);
+      } catch {
+        faceBlob = null;
+      }
+    }
+
+    let lastRes: { ok: boolean; status: number; data?: unknown; rawBody?: string; error?: string } = {
+      ok: false,
+      status: 0,
+      error: 'تصویر چهره برای ثبت تردد سریع ۱ آماده نیست',
+    };
+
+    // 1) Primary: POST /api/Kiosk/Fast1?gn={gn} (multipart/form-data with file1)
+    if (faceBlob) {
+      lastRes = await postMultipartFace(primaryEndpointUrl, faceBlob, false);
+      if (lastRes.ok) return parseEntryResult(primaryEndpointUrl, lastRes);
+      if (isNetworkDown(lastRes.status)) {
+        return {
+          url: primaryEndpointUrl,
+          ok: false,
+          rawBody: lastRes.rawBody,
+          error: 'خطا در ارتباط با سرور',
+        };
+      }
+    }
+
+    // 2) Retry JSON on POST /api/Kiosk/Fast1?gn={gn} with { faceImageBase64 }
+    if (!faceBlob || isRetryableMismatch(lastRes.status)) {
+      const jsonFast1 = await proxyJsonRequest<unknown>({
+        url: primaryEndpointUrl,
+        method: 'POST',
+        body: {
+          gn,
+          gateNumber: gn,
+          deviceId: payload.deviceId,
+          faceImageBase64: cleanBase64,
+        },
+      });
+      if (jsonFast1.ok) return parseEntryResult(primaryEndpointUrl, jsonFast1);
+      lastRes = jsonFast1;
+      if (isNetworkDown(jsonFast1.status)) {
+        return {
+          url: primaryEndpointUrl,
+          ok: false,
+          rawBody: jsonFast1.rawBody,
+          error: 'خطا در ارتباط با سرور',
+        };
+      }
+    }
+
+    // 3) Unified endpoint fallback: POST /api/Kiosk/FastEntry?gn={gn} & POST /api/Kiosk/Verify?gn={gn}
+    if (isRetryableMismatch(lastRes.status)) {
+      if (faceBlob) {
+        const fastEntryMp = await postMultipartFace(fastEntryUrl, faceBlob, false);
+        if (fastEntryMp.ok) return parseEntryResult(fastEntryUrl, fastEntryMp);
+        if (isNetworkDown(fastEntryMp.status)) {
+          return { url: fastEntryUrl, ok: false, rawBody: fastEntryMp.rawBody, error: 'خطا در ارتباط با سرور' };
+        }
+
+        const verifyMp = await postMultipartFace(smartVerifyUrl, faceBlob, true);
+        if (verifyMp.ok) {
+          if (verifyMp.data && typeof verifyMp.data === 'object') {
+            return parseEntryResult(smartVerifyUrl, verifyMp);
+          }
+          const vParsed = parseVerificationResponse(verifyMp.rawBody || '');
+          if (vParsed.kind === 'approved') {
+            const turnNum =
+              Number.parseInt(vParsed.ticketNumber.replace(/[^\d]/g, ''), 10) ||
+              vParsed.entryId ||
+              ++localFast2TurnSequence;
+            return {
+              url: smartVerifyUrl,
+              ok: true,
+              rawBody: verifyMp.rawBody,
+              data: {
+                ok: true,
+                entryId: vParsed.entryId || turnNum,
+                turnNumber: turnNum,
+                trackingCode: vParsed.trackingCode || `TURN-${turnNum}`,
+                trafficMode: 'fast_1',
+                shouldPrintTicket: true,
+                shouldOpenGate: vParsed.gateOpened === true ? false : true,
+                gateOpened: vParsed.gateOpened,
+                message: vParsed.displayMessage,
+              },
+            };
+          }
+        }
+      }
+
+      // 4) Legacy TrafficEntry JSON fallback
+      const legacyEntry = await proxyJsonRequest<unknown>({
+        url: legacyTrafficEntryUrl,
+        method: 'POST',
+        body: { ...payload, kioskTrafficMode: 'fast_1', modeCode: 1 },
+      });
+      if (legacyEntry.ok) return parseEntryResult(legacyTrafficEntryUrl, legacyEntry);
+
+      // 5) Legacy serverPath fallback
+      if (faceBlob && config.serverPath?.trim()) {
+        const legacyUploadUrl = buildUploadUrl({ ...config, apiMode: 'legacy' }, 'Fast1');
+        const legacyMp = await postMultipartFace(legacyUploadUrl, faceBlob, true);
+        if (legacyMp.ok) {
+          const vParsed = parseVerificationResponse(legacyMp.rawBody || '');
+          if (vParsed.kind === 'approved') {
+            const turnNum =
+              Number.parseInt(vParsed.ticketNumber.replace(/[^\d]/g, ''), 10) ||
+              vParsed.entryId ||
+              ++localFast2TurnSequence;
+            return {
+              url: legacyUploadUrl,
+              ok: true,
+              rawBody: legacyMp.rawBody,
+              data: {
+                ok: true,
+                entryId: vParsed.entryId || turnNum,
+                turnNumber: turnNum,
+                trackingCode: vParsed.trackingCode || `TURN-${turnNum}`,
+                trafficMode: 'fast_1',
+                shouldPrintTicket: true,
+                shouldOpenGate: vParsed.gateOpened === true ? false : true,
+                gateOpened: vParsed.gateOpened,
+                message: vParsed.displayMessage,
+              },
+            };
+          }
+        }
+      }
+    }
+
+    return {
+      url: primaryEndpointUrl,
+      ok: false,
+      rawBody: lastRes.rawBody,
+      error: lastRes.error || `HTTP ${lastRes.status}`,
+    };
+  }
+
+  // =========================================================================
+  // FAST_2 FLOW: POST /api/Kiosk/Fast2?gn={gn} (JSON { gn } -> FastEntry -> TrafficEntry -> Verify -> OpenGate)
+  // =========================================================================
+  const fast2Candidates: Array<{ url: string; body: Record<string, unknown> }> = [
+    { url: primaryEndpointUrl, body: { gn } },
+    { url: fastEntryUrl, body: { gn, gateNumber: gn, trafficMode: 'fast_2' } },
+    {
+      url: legacyTrafficEntryUrl,
+      body: { ...payload, gn, kioskTrafficMode: 'fast_2', modeCode },
+    },
+    { url: smartVerifyUrl, body: { gn } },
+  ];
+
+  let lastFast2Res: { ok: boolean; status: number; data?: unknown; rawBody?: string; error?: string } = {
+    ok: false,
+    status: 0,
+    error: 'خطا در ثبت تردد سریع ۲',
+  };
+
+  for (const candidate of fast2Candidates) {
+    const res = await proxyJsonRequest<unknown>({
+      url: candidate.url,
+      method: 'POST',
+      body: candidate.body,
+    });
+    if (res.ok) {
+      return parseEntryResult(candidate.url, res);
+    }
+    lastFast2Res = res;
+    if (isNetworkDown(res.status)) {
+      return {
+        url: candidate.url,
+        ok: false,
+        rawBody: res.rawBody,
+        error: 'خطا در ارتباط با سرور',
+      };
+    }
+    if (!isRetryableMismatch(res.status)) {
+      break;
+    }
+  }
+
+  // Last-resort compatibility fallback if all fast endpoints return 404/405: open gate directly via OpenGate / relay
+  if (lastFast2Res.status === 404 || lastFast2Res.status === 405) {
+    const gateRes = await triggerOpenGate(config);
+    if (gateRes.ok) {
+      const turnNumber = ++localFast2TurnSequence;
+      const now = new Date();
+      const pad = (n: number) => (n < 10 ? `0${n}` : String(n));
+      const printedAt = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(
+        now.getHours()
+      )}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+      return {
+        url: gateRes.url,
+        ok: true,
+        rawBody: JSON.stringify({
+          ok: true,
+          fallback: 'open_gate',
+          turnNumber,
+          gateOpened: true,
+        }),
+        data: {
+          ok: true,
+          entryId: turnNumber,
+          turnNumber,
+          trackingCode: `TURN-${turnNumber}`,
+          trafficMode: 'fast_2',
+          shouldPrintTicket: true,
+          shouldOpenGate: false,
+          gateOpened: true,
+          printedAt,
+          message: 'نوبت سریع صادر و درب گیت باز شد',
+        },
+      };
+    }
   }
 
   return {
-    url,
+    url: primaryEndpointUrl,
     ok: false,
-    rawBody: res.rawBody,
-    error: res.error || `HTTP ${res.status}`,
+    rawBody: lastFast2Res.rawBody,
+    error: lastFast2Res.error || `HTTP ${lastFast2Res.status}`,
   };
 }
 
@@ -651,36 +1015,44 @@ export async function sendBiometricPackage(params: {
   }
 
   // Live mode: exact 4-file FormData (`files`) + optional departmentId & companionsJson
-  const form = new FormData();
-  form.append('files', dataUrlToBlob(faceFullDataUrl), 'face1.jpg');
-  form.append('files', dataUrlToBlob(faceCropDataUrl), 'face2.jpg');
-  form.append('files', dataUrlToBlob(docFullDataUrl), 'cart1.jpg');
-  form.append('files', dataUrlToBlob(docCropDataUrl), 'cart2.jpg');
+  const buildForm = () => {
+    const form = new FormData();
+    form.append('files', dataUrlToBlob(faceFullDataUrl), 'face1.jpg');
+    form.append('files', dataUrlToBlob(faceCropDataUrl), 'face2.jpg');
+    form.append('files', dataUrlToBlob(docFullDataUrl), 'cart1.jpg');
+    form.append('files', dataUrlToBlob(docCropDataUrl), 'cart2.jpg');
 
-  if (departmentId) {
-    form.append('departmentId', departmentId);
-  }
-  if (companionsJson) {
-    form.append('companionsJson', companionsJson);
-  }
+    if (departmentId) {
+      form.append('departmentId', departmentId);
+    }
+    if (companionsJson) {
+      form.append('companionsJson', companionsJson);
+    }
+    return form;
+  };
 
-  try {
+  const postToUploadProxy = async (urlToHit: string) => {
     const res = await fetch('/api/proxy/upload', {
       method: 'POST',
       headers: {
-        'x-target-url': targetUrl,
+        'x-target-url': urlToHit,
       },
-      body: form,
+      body: buildForm(),
     });
-
     const rawBody = await res.text();
-    if (res.status === 502) {
+    return { status: res.status, rawBody, parsed: parseVerificationResponse(rawBody) };
+  };
+
+  try {
+    const primary = await postToUploadProxy(targetUrl);
+
+    if (primary.status === 502 || primary.status === 504) {
       return {
         url: targetUrl,
-        rawBody,
+        rawBody: primary.rawBody,
         parsed: {
           kind: 'invalid_json',
-          rawMessage: rawBody,
+          rawMessage: primary.rawBody,
           displayMessage: 'خطا در ارتباط با سرور',
           ticketNumber: '',
         },
@@ -688,10 +1060,37 @@ export async function sendBiometricPackage(params: {
       };
     }
 
+    // Automatic legacy compatibility fallback: if /api/Kiosk/Verify is missing (404/405) or returns HTML/invalid_json,
+    // transparently fall back to legacy serverPath (/ImageUpload/upload?gn=...&cm=...)
+    const shouldTryLegacyFallback =
+      config.apiMode === 'kiosk_v2' &&
+      Boolean(config.serverPath?.trim()) &&
+      (primary.status === 404 ||
+        primary.status === 405 ||
+        primary.parsed.kind === 'invalid_json');
+
+    if (shouldTryLegacyFallback) {
+      const legacyUrl = buildUploadUrl({ ...config, apiMode: 'legacy' }, currentMadrak);
+      if (legacyUrl && legacyUrl !== targetUrl) {
+        const fallback = await postToUploadProxy(legacyUrl);
+        if (
+          fallback.status !== 502 &&
+          fallback.status !== 504 &&
+          fallback.parsed.kind !== 'invalid_json'
+        ) {
+          return {
+            url: legacyUrl,
+            rawBody: fallback.rawBody,
+            parsed: fallback.parsed,
+          };
+        }
+      }
+    }
+
     return {
       url: targetUrl,
-      rawBody,
-      parsed: parseVerificationResponse(rawBody),
+      rawBody: primary.rawBody,
+      parsed: primary.parsed,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'خطا در ارتباط با سرور';
@@ -1143,7 +1542,10 @@ export function evaluateFaceFrameSimilarity(
  * - openGateLocal = false && kiosk_v2 -> POST /api/Kiosk/OpenGate?gateNumber={gateNumber}
  * - openGateLocal = false && legacy -> GET serverRelayAddress + gateNumber
  */
-export async function triggerOpenGate(config: GateConfig): Promise<OpenGateResult> {
+export async function triggerOpenGate(
+  config: GateConfig,
+  relayOverride?: { relayIp?: string; relayNum?: number }
+): Promise<OpenGateResult> {
   const targetUrl = buildOpenGateUrl(config);
   const method: 'GET' | 'POST' =
     !config.openGateLocal && config.apiMode === 'kiosk_v2' ? 'POST' : 'GET';
@@ -1167,17 +1569,88 @@ export async function triggerOpenGate(config: GateConfig): Promise<OpenGateResul
     };
   }
 
+  const gateNumberInt = Number.parseInt(config.gateNumber, 10) || 1;
+
   try {
     const res = await fetch('/api/proxy/open-gate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: targetUrl, method }),
+      body: JSON.stringify({
+        url: targetUrl,
+        method,
+        body: method === 'POST' ? { gateNumber: gateNumberInt } : undefined,
+      }),
     });
     const data = (await res.json()) as { ok?: boolean; status?: number; error?: string };
+    if (data.ok) {
+      return {
+        url: targetUrl,
+        method,
+        ok: true,
+        status: data.status,
+      };
+    }
+
+    // Legacy compatibility fallback: if kiosk_v2 /api/Kiosk/OpenGate fails or returns 404/HTML, try serverRelayAddress GET
+    const legacyRelayBase = config.serverRelayAddress?.trim();
+    if (!config.openGateLocal && config.apiMode === 'kiosk_v2' && legacyRelayBase) {
+      const legacyUrl = `${legacyRelayBase}${config.gateNumber.trim()}`;
+      if (legacyUrl !== targetUrl) {
+        const legacyRes = await fetch('/api/proxy/open-gate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: legacyUrl, method: 'GET' }),
+        });
+        const legacyData = (await legacyRes.json()) as {
+          ok?: boolean;
+          status?: number;
+          error?: string;
+        };
+        if (legacyData.ok) {
+          return {
+            url: legacyUrl,
+            method: 'GET',
+            ok: true,
+            status: legacyData.status,
+          };
+        }
+      }
+    }
+
+    // Direct relay override fallback returned by server's TrafficEntry ({ relayIp, relayNum })
+    const cleanRelayIp = relayOverride?.relayIp?.trim();
+    if (cleanRelayIp && /^[a-z0-9.-]+(?::\d{1,5})?$/i.test(cleanRelayIp)) {
+      const relayNum =
+        typeof relayOverride?.relayNum === 'number' && relayOverride.relayNum > 0
+          ? Math.trunc(relayOverride.relayNum)
+          : gateNumberInt;
+      const directRelayUrl = `http://${cleanRelayIp}/?Command(DriveRelay${relayNum},5000)`;
+      if (directRelayUrl !== targetUrl) {
+        const directRes = await fetch('/api/proxy/open-gate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: directRelayUrl, method: 'GET' }),
+        });
+        const directData = (await directRes.json()) as {
+          ok?: boolean;
+          status?: number;
+          error?: string;
+        };
+        if (directData.ok) {
+          return {
+            url: directRelayUrl,
+            method: 'GET',
+            ok: true,
+            status: directData.status,
+          };
+        }
+      }
+    }
+
     return {
       url: targetUrl,
       method,
-      ok: Boolean(data.ok),
+      ok: false,
       status: data.status,
       error: data.error,
     };

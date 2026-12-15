@@ -2,11 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_CONFIG,
+  analyzeDocumentSlotFrame,
+  analyzeFaceFrameData,
   autoNormalizeCardAngle,
   buildDerivedConfigFromIp,
   buildKioskBranchesUrl,
   buildKioskCompareUrl,
   buildKioskConfigUrl,
+  buildKioskFast1Url,
+  buildKioskFast2Url,
+  buildKioskFastEntryUrl,
   buildKioskHealthUrl,
   buildKioskLivenessUrl,
   buildKioskOpenGateUrl,
@@ -17,6 +22,7 @@ import {
   buildKioskVerifyUrl,
   buildOpenGateUrl,
   buildPreRegisterPayload,
+  buildSignalRHubUrl,
   buildTouchCompanions,
   buildTrafficEntryPayload,
   buildUploadUrl,
@@ -28,12 +34,16 @@ import {
   formatRoomLabel,
   generateAppConfigXml,
   getBranchVisualMeta,
+  getCameraVideoRotationClasses,
   getPersianDateTime,
   getTimeNow,
+  hasExplicitTrafficModeField,
   isConfigValid,
+  normalizeCameraRotationDeg,
   normalizeKioskBranch,
   normalizeScorePercent,
   normalizeTrafficModeResponse,
+  normalizeTrafficModeValue,
   isFaceCentered,
   isFrameCorrupted,
   isTouchDebounced,
@@ -44,9 +54,13 @@ import {
   parseEnvGateNumber,
   parseEnvRuntimeOverrides,
   parseKioskLaunchOptions,
+  parseSignalRTrafficModeEvent,
   parseTrafficEntryResponse,
   parseVerificationResponse,
   parseViewFromHash,
+  resolveEffectiveTrafficMode,
+  rotateCameraStep90,
+  selectDualKioskCameras,
   selectSharpestFrame,
   shouldAutoTriggerGuardAlert,
   toPersianNumbers,
@@ -648,6 +662,408 @@ test('parseEnvRuntimeOverrides parses complete .env.example configuration into G
   assert.equal(merged.trafficMode, 'fast_1');
   assert.equal(merged.executionMode, 'live');
 });
+
+test('selectDualKioskCameras automatically distinguishes tablet front camera and connected USB card webcam', () => {
+  // Swapped OS enumeration: USB webcam at index 0, Integrated Front Camera at index 1
+  const swapped = selectDualKioskCameras(
+    [
+      { deviceId: 'obs-1', label: 'OBS Virtual Camera' },
+      { deviceId: 'usb-cam', label: 'USB 2.0 HD UVC WebCam (046d:0825)' },
+      { deviceId: 'tab-front', label: 'Integrated Camera Front (Intel)' },
+    ],
+    { faceCameraIndex: 0, madrakCameraIndex: 1 }
+  );
+  assert.equal(swapped.cameraCount, 2);
+  assert.equal(swapped.autoDetectedLabels, true);
+  assert.equal(swapped.faceDevice?.deviceId, 'tab-front');
+  assert.equal(swapped.madrakDevice?.deviceId, 'usb-cam');
+
+  // Ambiguous labels fall back to configured faceCameraIndex / madrakCameraIndex
+  const fallback = selectDualKioskCameras(
+    [
+      { deviceId: 'cam-a', label: '' },
+      { deviceId: 'cam-b', label: '' },
+    ],
+    { faceCameraIndex: 0, madrakCameraIndex: 1 }
+  );
+  assert.equal(fallback.autoDetectedLabels, false);
+  assert.equal(fallback.faceDevice?.deviceId, 'cam-a');
+  assert.equal(fallback.madrakDevice?.deviceId, 'cam-b');
+});
+
+test('analyzeFaceFrameData and analyzeDocumentSlotFrame enforce quality gates before advancing stages', () => {
+  const w = 80;
+  const h = 60;
+  const makeBuffer = (r: number, g: number, b: number) => {
+    const buf = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      buf[i * 4] = r;
+      buf[i * 4 + 1] = g;
+      buf[i * 4 + 2] = b;
+      buf[i * 4 + 3] = 255;
+    }
+    return buf;
+  };
+
+  // 1. Dark / blocked camera frame -> low_light
+  const darkCheck = analyzeFaceFrameData(makeBuffer(5, 5, 5), w, h, 50);
+  assert.equal(darkCheck.passed, false);
+  assert.equal(darkCheck.hint, 'low_light');
+
+  // 2. Empty lit wall (no face) -> no_face
+  const wallCheck = analyzeFaceFrameData(makeBuffer(160, 165, 175), w, h, 50);
+  assert.equal(wallCheck.passed, false);
+  assert.equal(wallCheck.hint, 'no_face');
+
+  // 3. Textured centered face-like patch -> passed === true
+  const faceBuf = makeBuffer(120, 130, 145);
+  for (let y = 16; y < 44; y++) {
+    for (let x = 28; x < 52; x++) {
+      const idx = (y * w + x) * 4;
+      // Skin chrominance + crisp eye/mouth contrast features
+      const feature = (x + y) % 3 === 0 ? -42 : 12;
+      faceBuf[idx] = Math.min(255, Math.max(0, 198 + feature));
+      faceBuf[idx + 1] = Math.min(255, Math.max(0, 146 + feature));
+      faceBuf[idx + 2] = Math.min(255, Math.max(0, 118 + feature));
+    }
+  }
+  const centeredFace = analyzeFaceFrameData(faceBuf, w, h, 50);
+  assert.equal(centeredFace.hasFace, true);
+  assert.equal(centeredFace.isCentered, true);
+  assert.equal(centeredFace.isSharp, true);
+  assert.equal(centeredFace.passed, true);
+  assert.equal(centeredFace.hint, 'ready');
+
+  // 4. Off-center face -> move_right or move_left hint (never passes)
+  const offCenterBuf = makeBuffer(120, 130, 145);
+  for (let y = 16; y < 44; y++) {
+    for (let x = 2; x < 24; x++) {
+      const idx = (y * w + x) * 4;
+      const feature = (x + y) % 3 === 0 ? -42 : 12;
+      offCenterBuf[idx] = Math.min(255, Math.max(0, 198 + feature));
+      offCenterBuf[idx + 1] = Math.min(255, Math.max(0, 146 + feature));
+      offCenterBuf[idx + 2] = Math.min(255, Math.max(0, 118 + feature));
+    }
+  }
+  const offCheck = analyzeFaceFrameData(offCenterBuf, w, h, 50);
+  assert.equal(offCheck.passed, false);
+  assert.equal(offCheck.hint, 'move_right');
+
+  // 5. Document slot baseline vs National ID card inserted
+  const emptyTray = makeBuffer(210, 212, 215);
+  const unchanged = analyzeDocumentSlotFrame(emptyTray, emptyTray, w, h);
+  assert.equal(unchanged.detected, false);
+
+  const cardPlaced = new Uint8ClampedArray(emptyTray);
+  for (let y = 15; y < 45; y++) {
+    for (let x = 20; x < 60; x++) {
+      const idx = (y * w + x) * 4;
+      const pattern = (x * y) % 2 === 0 ? 45 : 130;
+      cardPlaced[idx] = pattern;
+      cardPlaced[idx + 1] = pattern + 15;
+      cardPlaced[idx + 2] = pattern + 35;
+    }
+  }
+  const placedCheck = analyzeDocumentSlotFrame(cardPlaced, emptyTray, w, h);
+  assert.equal(placedCheck.detected, true);
+});
+
+test('normalizeCameraRotationDeg, rotateCameraStep90, getCameraVideoRotationClasses, and camera swapping work consistently', () => {
+  assert.equal(normalizeCameraRotationDeg(0), 0);
+  assert.equal(normalizeCameraRotationDeg(90), 90);
+  assert.equal(normalizeCameraRotationDeg(-90), 270);
+  assert.equal(normalizeCameraRotationDeg(-180), 180);
+  assert.equal(normalizeCameraRotationDeg(450), 90);
+  assert.equal(normalizeCameraRotationDeg(undefined), 0);
+
+  assert.equal(rotateCameraStep90(0, 90), 90);
+  assert.equal(rotateCameraStep90(90, 90), 180);
+  assert.equal(rotateCameraStep90(180, 90), 270);
+  assert.equal(rotateCameraStep90(270, 90), 0);
+  assert.equal(rotateCameraStep90(0, -90), 270);
+
+  assert.match(getCameraVideoRotationClasses(90, 'cover-fullscreen'), /rotate-90/);
+  assert.match(getCameraVideoRotationClasses(-90, 'contain-frame'), /rotate-\[270deg\]/);
+
+  const devices = [
+    { deviceId: 'cam-usb', label: 'Logitech C270 USB Webcam', groupId: 'g1' },
+    { deviceId: 'cam-front', label: 'Integrated Front Camera', groupId: 'g2' },
+  ];
+  const normalSel = selectDualKioskCameras(devices, { swapDualCameras: false });
+  assert.equal(normalSel.faceDevice?.deviceId, 'cam-front');
+  assert.equal(normalSel.madrakDevice?.deviceId, 'cam-usb');
+
+  const swappedSel = selectDualKioskCameras(devices, { swapDualCameras: true });
+  assert.equal(swappedSel.faceDevice?.deviceId, 'cam-usb');
+  assert.equal(swappedSel.madrakDevice?.deviceId, 'cam-front');
+});
+
+test('gate-open crash hardening and fast_1 / fast_2 traffic mode & entry parsing', () => {
+  // Numeric / null / undefined room numbers must never throw .trim() TypeError
+  assert.equal(formatRoomLabel(204), 'اتاق ۲۰۴');
+  assert.equal(formatRoomLabel(null), '');
+  assert.equal(formatRoomLabel(undefined), '');
+  assert.equal(toPersianNumbers(null), '');
+  assert.equal(toPersianNumbers(undefined), '');
+
+  const verifyWithNumericRoom = parseVerificationResponse(
+    JSON.stringify({
+      ok: true,
+      matched: true,
+      turnNumber: 1205,
+      entryId: 205,
+      gateOpened: true,
+      queueRecord: {
+        id: 'gq-205',
+        roomNumber: 308,
+        floor: 3,
+        companionsCount: '2',
+      },
+    })
+  );
+  assert.equal(verifyWithNumericRoom.kind, 'approved');
+  assert.equal(verifyWithNumericRoom.queueRecord?.roomNumber, '308');
+  assert.equal(formatRoomLabel(verifyWithNumericRoom.queueRecord?.roomNumber), 'اتاق ۳۰۸');
+  assert.equal(verifyWithNumericRoom.queueRecord?.companionsCount, 2);
+
+  // Wrapped { data } / { result } and numeric enum TrafficMode responses
+  const wrappedNumFast1 = normalizeTrafficModeResponse({
+    data: { gateNumber: 3, mode: 1 },
+  });
+  assert.equal(wrappedNumFast1.kioskTrafficMode, 'fast_1');
+  assert.equal(wrappedNumFast1.gateNumber, 3);
+  assert.equal(wrappedNumFast1.requiresFaceCapture, true);
+  assert.equal(wrappedNumFast1.requiresIdCard, false);
+
+  const wrappedStrFast2 = normalizeTrafficModeResponse({
+    result: { TrafficMode: 'fast-2', GateNumber: 2 },
+  });
+  assert.equal(wrappedStrFast2.kioskTrafficMode, 'fast_2');
+  assert.equal(wrappedStrFast2.gateNumber, 2);
+  assert.equal(wrappedStrFast2.requiresFaceCapture, false);
+
+  // resolveEffectiveTrafficMode preserves configured .env fast_1/fast_2 when server poll fails
+  const fallbackFast1 = resolveEffectiveTrafficMode({
+    executionMode: 'live',
+    configuredMode: 'fast_1',
+    syncFromServer: true,
+    gateNumber: '2',
+    serverResult: { ok: false, data: normalizeTrafficModeResponse({ mode: 'normal' }, 2) },
+  });
+  assert.equal(fallbackFast1.kioskTrafficMode, 'fast_1');
+  assert.equal(fallbackFast1.gateNumber, 2);
+
+  const liveServerFast2 = resolveEffectiveTrafficMode({
+    executionMode: 'live',
+    configuredMode: 'normal',
+    syncFromServer: true,
+    gateNumber: '1',
+    serverResult: { ok: true, data: normalizeTrafficModeResponse({ modeCode: 2 }, 1) },
+  });
+  assert.equal(liveServerFast2.kioskTrafficMode, 'fast_2');
+
+  // Wrapped TrafficEntry with gateOpened=true does not force double OpenGate
+  const entryAlreadyOpened = parseTrafficEntryResponse({
+    data: {
+      ok: true,
+      entryId: 401,
+      turnNumber: 1401,
+      trafficMode: 1,
+      gateOpened: true,
+    },
+  });
+  assert.equal(entryAlreadyOpened.ok, true);
+  assert.equal(entryAlreadyOpened.trafficMode, 'fast_1');
+  assert.equal(entryAlreadyOpened.turnNumber, 1401);
+  assert.equal(entryAlreadyOpened.gateOpened, true);
+  assert.equal(entryAlreadyOpened.shouldOpenGate, false);
+
+  // Legacy { id: "{1402}" } wrapped entry
+  const legacyFast2Entry = parseTrafficEntryResponse({
+    result: { id: '{1402}', trafficMode: 'fast_2' },
+  });
+  assert.equal(legacyFast2Entry.ok, true);
+  assert.equal(legacyFast2Entry.turnNumber, 1402);
+  assert.equal(legacyFast2Entry.shouldOpenGate, true);
+});
+
+test('parseVerificationResponse handles PascalCase, double-serialized JSON, BOM, wrapped envelopes, negated Persian, and plain-text tickets', () => {
+  // 1) PascalCase legacy ASP.NET response with BOM
+  const pascalLegacy = parseVerificationResponse(
+    '\uFEFF' + JSON.stringify({ Message: 'هویت با موفقیت تأیید شد', Id: '{1088}' })
+  );
+  assert.equal(pascalLegacy.kind, 'approved');
+  assert.equal(pascalLegacy.ticketNumber, '1088');
+
+  // 2) Double-serialized JSON string (ASP.NET Ok(JsonConvert.SerializeObject(...)))
+  const doubleEncoded = parseVerificationResponse(
+    JSON.stringify(JSON.stringify({ message: 'تایید شد', id: '{1099}' }))
+  );
+  assert.equal(doubleEncoded.kind, 'approved');
+  assert.equal(doubleEncoded.ticketNumber, '1099');
+
+  // 3) Wrapped { data: { ... } } PascalCase v2 response
+  const wrappedV2 = parseVerificationResponse(
+    JSON.stringify({
+      Success: true,
+      Data: { Matched: true, TurnNumber: 2045, GateOpened: true, Message: 'موفق' },
+    })
+  );
+  assert.equal(wrappedV2.kind, 'approved');
+  assert.equal(wrappedV2.ticketNumber, '2045');
+  assert.equal(wrappedV2.gateOpened, true);
+
+  // 4) Negated Persian message ("تایید نشد") must NEVER falsely approve
+  const negated = parseVerificationResponse(
+    JSON.stringify({ Message: 'احراز هویت تایید نشد', Id: '' })
+  );
+  assert.equal(negated.kind, 'mismatch_fail');
+
+  // 5) Plain-text legacy ticket number "{1120}"
+  const plainTicket = parseVerificationResponse('{1120}');
+  assert.equal(plainTicket.kind, 'approved');
+  assert.equal(plainTicket.ticketNumber, '1120');
+
+  // 6) HTML SPA fallback or error page stays invalid_json (triggers legacy endpoint fallback)
+  const spaHtml = parseVerificationResponse('<!doctype html><html><body>Not Found</body></html>');
+  assert.equal(spaHtml.kind, 'invalid_json');
+});
+
+test('server-driven live TrafficMode & fast_1/fast_2 entry parsing handles Persian labels, primitives, gate arrays, and PascalCase envelopes', () => {
+  // Persian digits/labels and common server aliases
+  assert.equal(normalizeTrafficModeValue('سریع ۱'), 'fast_1');
+  assert.equal(normalizeTrafficModeValue('تردد سریع ۲'), 'fast_2');
+  assert.equal(normalizeTrafficModeValue('فقط چهره'), 'fast_1');
+  assert.equal(normalizeTrafficModeValue('دکمه شماره'), 'fast_2');
+  assert.equal(normalizeTrafficModeValue('معمولی'), 'normal');
+  assert.equal(normalizeTrafficModeValue('quick_1'), 'fast_1');
+  assert.equal(normalizeTrafficModeValue('face_only'), 'fast_1');
+  assert.equal(normalizeTrafficModeValue('button_only'), 'fast_2');
+  assert.equal(normalizeTrafficModeValue(2), 'fast_2');
+
+  // Primitive number/string TrafficMode responses
+  assert.equal(normalizeTrafficModeResponse(1, 3).kioskTrafficMode, 'fast_1');
+  assert.equal(normalizeTrafficModeResponse(1, 3).gateNumber, 3);
+  assert.equal(normalizeTrafficModeResponse('fast_2', 2).kioskTrafficMode, 'fast_2');
+  assert.equal(normalizeTrafficModeResponse({ ok: true, data: 'fast_1' }, 4).kioskTrafficMode, 'fast_1');
+
+  // Array of gates matching fallbackGateNumber
+  const gateArrayPayload = {
+    gates: [
+      { gateNumber: 1, kioskTrafficMode: 'normal' },
+      { gateNumber: 2, trafficType: 1 },
+      { gateNumber: 3, entryMode: 'fast_2' },
+    ],
+  };
+  assert.equal(normalizeTrafficModeResponse(gateArrayPayload, 2).kioskTrafficMode, 'fast_1');
+  assert.equal(normalizeTrafficModeResponse(gateArrayPayload, 3).kioskTrafficMode, 'fast_2');
+
+  // Nested { config: { trafficType: 1 } }
+  const nestedConfig = normalizeTrafficModeResponse({ config: { trafficType: 1, gateNumber: 5 } }, 5);
+  assert.equal(nestedConfig.kioskTrafficMode, 'fast_1');
+  assert.equal(nestedConfig.gateNumber, 5);
+
+  // hasExplicitTrafficModeField distinguishes real traffic mode payloads from plain Kiosk/Config
+  assert.equal(hasExplicitTrafficModeField({ branchName: 'شعبه ۱', minCompareScore: 0.65 }), false);
+  assert.equal(hasExplicitTrafficModeField({ branchName: 'شعبه ۱', trafficType: 2 }), true);
+  assert.equal(hasExplicitTrafficModeField(gateArrayPayload, 2), true);
+
+  // PascalCase / wrapped / Persian-field TrafficEntry responses
+  const pascalEntry = parseTrafficEntryResponse({
+    Data: { TurnNumber: 2050, GateOpened: true, TrafficMode: 'fast_1', RelayIp: '192.168.2.226', RelayNum: 2 },
+  });
+  assert.equal(pascalEntry.ok, true);
+  assert.equal(pascalEntry.turnNumber, 2050);
+  assert.equal(pascalEntry.trafficMode, 'fast_1');
+  assert.equal(pascalEntry.gateOpened, true);
+  assert.equal(pascalEntry.shouldOpenGate, false);
+  assert.equal(pascalEntry.relayIp, '192.168.2.226');
+  assert.equal(pascalEntry.relayNum, 2);
+
+  const nobatEntry = parseTrafficEntryResponse({
+    Result: { Nobat: '۳۰۱', Success: true },
+  });
+  assert.equal(nobatEntry.ok, true);
+  assert.equal(nobatEntry.turnNumber, 301);
+  assert.equal(nobatEntry.shouldOpenGate, true);
+});
+
+test('Fast1/Fast2/FastEntry/SignalR builders and parseSignalRTrafficModeEvent enforce applyToAll and targetGateNumbers', () => {
+  const cfg = {
+    kioskApiBase: 'http://192.168.2.250:8080',
+    signalServer: 'http://192.168.2.250:8080/message',
+    gateNumber: '2',
+  };
+  assert.equal(buildKioskFast1Url(cfg), 'http://192.168.2.250:8080/api/Kiosk/Fast1?gn=2');
+  assert.equal(buildKioskFast2Url(cfg), 'http://192.168.2.250:8080/api/Kiosk/Fast2?gn=2');
+  assert.equal(buildKioskFastEntryUrl(cfg), 'http://192.168.2.250:8080/api/Kiosk/FastEntry?gn=2');
+  assert.equal(buildSignalRHubUrl(cfg), 'http://192.168.2.250:8080/message');
+  assert.equal(
+    buildSignalRHubUrl({ kioskApiBase: 'http://192.168.2.250:8080', signalServer: '192.168.2.250:8080' }),
+    'http://192.168.2.250:8080/message'
+  );
+
+  // 1) Direct KIOSK_TRAFFIC_MODE_CHANGED with applyToAll: true -> applies to any gate
+  const allEvent = parseSignalRTrafficModeEvent(
+    'KIOSK_TRAFFIC_MODE_CHANGED',
+    [{ kioskTrafficMode: 'fast_1', modeCode: 1, applyToAll: true }],
+    3
+  );
+  assert.equal(allEvent.matched, true);
+  assert.equal(allEvent.appliesToGate, true);
+  assert.equal(allEvent.config?.kioskTrafficMode, 'fast_1');
+  assert.equal(allEvent.config?.gateNumber, 3);
+
+  // 2) TrafficModeChanged with applyToAll: false and targetGateNumbers -> filters strictly
+  const targetedMatch = parseSignalRTrafficModeEvent(
+    'TrafficModeChanged',
+    [{ kioskTrafficMode: 'fast_2', modeCode: 2, applyToAll: false, targetGateNumbers: [1, 3] }],
+    3
+  );
+  assert.equal(targetedMatch.matched, true);
+  assert.equal(targetedMatch.appliesToGate, true);
+  assert.equal(targetedMatch.config?.kioskTrafficMode, 'fast_2');
+
+  const targetedMiss = parseSignalRTrafficModeEvent(
+    'TrafficModeChanged',
+    [{ kioskTrafficMode: 'fast_2', modeCode: 2, applyToAll: false, targetGateNumbers: [1, 3] }],
+    2
+  );
+  assert.equal(targetedMiss.matched, true);
+  assert.equal(targetedMiss.appliesToGate, false);
+
+  // 3) SendMessage with eventType == "KIOSK_TRAFFIC_MODE_CHANGED" (both object and JSON string)
+  const sendMsgMatch = parseSignalRTrafficModeEvent(
+    'SendMessage',
+    [
+      'system',
+      JSON.stringify({
+        eventType: 'KIOSK_TRAFFIC_MODE_CHANGED',
+        kioskTrafficMode: 'fast_1',
+        modeCode: 1,
+        applyToAll: true,
+      }),
+    ],
+    1
+  );
+  assert.equal(sendMsgMatch.matched, true);
+  assert.equal(sendMsgMatch.appliesToGate, true);
+  assert.equal(sendMsgMatch.config?.kioskTrafficMode, 'fast_1');
+
+  // 4) Unrelated SendMessage must be ignored
+  const unrelatedMsg = parseSignalRTrafficModeEvent(
+    'SendMessage',
+    ['operator', JSON.stringify({ eventType: 'CHAT_NOTICE', text: 'hello' })],
+    1
+  );
+  assert.equal(unrelatedMsg.matched, false);
+  assert.equal(unrelatedMsg.appliesToGate, false);
+});
+
+
+
+
+
 
 
 

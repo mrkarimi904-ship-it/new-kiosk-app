@@ -5,8 +5,10 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Camera,
   CheckCircle2,
   ClipboardList,
+  CreditCard,
   DoorOpen,
   FileText,
   Gavel,
@@ -18,6 +20,7 @@ import {
   Maximize2,
   Minimize2,
   Printer,
+  RotateCw,
   Scale,
   Settings2,
   ShieldAlert,
@@ -33,9 +36,9 @@ import {
 } from 'lucide-react';
 import { CARD_SAMPLE_URL, EMBLEM_URL, VISITOR_SAMPLE_URL } from '../core/assets';
 import {
-  autoNormalizeCardAngle,
   buildOpenGateUrl,
   buildPreRegisterPayload,
+  buildSignalRHubUrl,
   buildTouchCompanions,
   buildTrafficEntryPayload,
   buildUploadUrl,
@@ -43,16 +46,21 @@ import {
   decidePrintIsolation,
   formatRoomLabel,
   getBranchVisualMeta,
+  getCameraVideoRotationClasses,
   getPersianDateTime,
   getTimeNow,
   getTrafficModeDefaults,
   getTrafficModeLabel,
   isFrameCorrupted,
   isTouchDebounced,
+  normalizeCameraRotationDeg,
+  resolveEffectiveTrafficMode,
+  rotateCameraStep90,
   selectSharpestFrame,
   shouldAutoTriggerGuardAlert,
   toPersianNumbers,
   validateBiometricPackageInputs,
+  type FaceGuidanceHint,
 } from '../core/kioskLogic';
 import type {
   ActiveView,
@@ -60,6 +68,7 @@ import type {
   BranchVisualMeta,
   CapturedFaceCandidate,
   EndpointTrace,
+  FaceRect,
   GateConfig,
   KioskBranch,
   KioskQueueRecord,
@@ -70,6 +79,7 @@ import type {
   SignalConnectionState,
   VerificationResult,
 } from '../core/types';
+import { CameraCalibrationModal } from './CameraCalibrationModal';
 import { HandCardSlotAnimation } from './HandCardSlotAnimation';
 import { ThermalReceipt } from './ThermalReceipt';
 import {
@@ -88,6 +98,14 @@ import {
   triggerOpenGate,
 } from '../services/gateApi';
 import {
+  captureMadrakImagesFromVideo,
+  captureSharpFaceCandidate,
+  evaluateLiveFaceVideoFrame,
+  evaluateLiveMadrakVideoFrame,
+  openDualKioskCameras,
+  sampleVideoRgba,
+} from '../utils/kioskCamera';
+import {
   STAGE_VOICE_PROMPTS,
   speakPersianCalm,
   stopPersianVoice,
@@ -97,6 +115,7 @@ interface AutoKioskScreenProps {
   variant: KioskScreenVariant;
   config: GateConfig;
   signalState: SignalConnectionState;
+  onSignalStateChange?: (state: SignalConnectionState) => void;
   isFullscreen?: boolean;
   onToggleFullscreen?: () => void;
   onUpdateConfig?: (partial: Partial<GateConfig>) => void;
@@ -137,6 +156,7 @@ export function AutoKioskScreen({
   variant,
   config,
   signalState,
+  onSignalStateChange,
   isFullscreen = false,
   onToggleFullscreen,
   onUpdateConfig,
@@ -184,29 +204,75 @@ export function AutoKioskScreen({
   const [gateRelayError, setGateRelayError] = useState<string>('');
   const [printWarning, setPrintWarning] = useState<string>('');
   const [interactionNonce, setInteractionNonce] = useState<number>(0);
-  const normalizedCardDeg = autoNormalizeCardAngle(config.madrakCameraRotationCart);
+  const normFaceDeg = normalizeCameraRotationDeg(config.faceCameraRotation);
+  const normalizedCardDeg = normalizeCameraRotationDeg(config.madrakCameraRotationCart);
 
-  // Discreet mode selector modal (traffic mode & entry/branch mode only)
+  // Discreet mode selector modal & Live dual-camera calibration modal
   const [operatorMenuOpen, setOperatorMenuOpen] = useState<boolean>(false);
+  const [cameraModalOpen, setCameraModalOpen] = useState<boolean>(false);
 
-  // Silent live WebRTC camera (automatically used if a physical camera is attached)
+  // Auto-detected dual live WebRTC cameras:
+  // 1) Tablet front/integrated camera for visitor face capture
+  // 2) Connected external USB webcam for National ID card scanning
   const [webcamReady, setWebcamReady] = useState<boolean>(false);
+  const [madrakReady, setMadrakReady] = useState<boolean>(false);
+  const [activeFaceStream, setActiveFaceStream] = useState<MediaStream | null>(null);
+  const [activeMadrakStream, setActiveMadrakStream] = useState<MediaStream | null>(null);
+  const [cameraRefreshNonce, setCameraRefreshNonce] = useState<number>(0);
+  const [faceCamLabel, setFaceCamLabel] = useState<string>('');
+  const [madrakCamLabel, setMadrakCamLabel] = useState<string>('');
+  const [cameraAccessNote, setCameraAccessNote] = useState<string>('');
+  const [faceHint, setFaceHint] = useState<FaceGuidanceHint>('no_face');
+  const [faceHintText, setFaceHintText] = useState<string>(
+    'لطفاً مقابل دوربین در مرکز کادر بایستید'
+  );
+  const [cardDetectedNotice, setCardDetectedNotice] = useState<boolean>(false);
+  const [manualCardConfirmCount, setManualCardConfirmCount] = useState<number>(0);
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const madrakVideoRef = useRef<HTMLVideoElement | null>(null);
+  const madrakPreviewVideoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const madrakStreamRef = useRef<MediaStream | null>(null);
+  const webcamReadyRef = useRef<boolean>(false);
+  const madrakReadyRef = useRef<boolean>(false);
+  const faceRotationRef = useRef<number>(normFaceDeg);
+  const madrakRotationRef = useRef<number>(normalizedCardDeg);
+  const lastFaceRectRef = useRef<FaceRect | null>(null);
+  const manualCardConfirmRef = useRef<number>(0);
+  const camerasProbedRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
   const bestFaceRef = useRef<CapturedFaceCandidate | null>(null);
   const sendingLockRef = useRef<boolean>(false);
   const madrakHasFrameRef = useRef<boolean>(false);
   const pipelineTokenRef = useRef<number>(0);
+  const actionResetTimerRef = useRef<number | null>(null);
   const operatorMenuRef = useRef<boolean>(false);
   const lastTapMsRef = useRef<number>(0);
   const autoGuardTriggeredRef = useRef<boolean>(false);
   const stageRef = useRef<AutoKioskStage>(stage);
   const consecutiveFailuresRef = useRef<number>(consecutiveFailures);
   const voiceMutedRef = useRef<boolean>(voiceMuted);
+  const pendingServerTrafficModeRef = useRef<KioskTrafficModeConfig | null>(null);
+  const trafficPollInFlightRef = useRef<boolean>(false);
 
   useEffect(() => {
     stageRef.current = stage;
+    if (
+      pendingServerTrafficModeRef.current &&
+      stage !== 'verifying' &&
+      stage !== 'gate_open'
+    ) {
+      const pending = pendingServerTrafficModeRef.current;
+      pendingServerTrafficModeRef.current = null;
+      setTrafficModeConfig((prev) =>
+        prev.kioskTrafficMode === pending.kioskTrafficMode &&
+        prev.modeCode === pending.modeCode &&
+        prev.gateNumber === pending.gateNumber
+          ? prev
+          : pending
+      );
+    }
   }, [stage]);
 
   useEffect(() => {
@@ -218,8 +284,28 @@ export function AutoKioskScreen({
   }, [voiceMuted]);
 
   useEffect(() => {
-    operatorMenuRef.current = operatorMenuOpen || guardHelpModal !== null;
-  }, [operatorMenuOpen, guardHelpModal]);
+    webcamReadyRef.current = webcamReady;
+  }, [webcamReady]);
+
+  useEffect(() => {
+    madrakReadyRef.current = madrakReady;
+  }, [madrakReady]);
+
+  useEffect(() => {
+    faceRotationRef.current = normFaceDeg;
+  }, [normFaceDeg]);
+
+  useEffect(() => {
+    madrakRotationRef.current = normalizedCardDeg;
+  }, [normalizedCardDeg]);
+
+  useEffect(() => {
+    manualCardConfirmRef.current = manualCardConfirmCount;
+  }, [manualCardConfirmCount]);
+
+  useEffect(() => {
+    operatorMenuRef.current = operatorMenuOpen || cameraModalOpen || guardHelpModal !== null;
+  }, [operatorMenuOpen, cameraModalOpen, guardHelpModal]);
 
   useEffect(() => {
     setBranchTitle(config.branchName);
@@ -229,19 +315,42 @@ export function AutoKioskScreen({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (actionResetTimerRef.current !== null) {
+        window.clearTimeout(actionResetTimerRef.current);
+        actionResetTimerRef.current = null;
+      }
       stopPersianVoice();
     };
   }, []);
 
-  // Load GET /api/Kiosk/Config, /Branches, and initial + periodic GET /api/Kiosk/TrafficMode?gateNumber=...
+  // Immediately reflect simulation / manual TrafficMode overrides before async polling resolves
+  useEffect(() => {
+    if (config.executionMode === 'simulation' || config.syncTrafficModeFromServer === false) {
+      pendingServerTrafficModeRef.current = null;
+      setTrafficModeConfig(getTrafficModeDefaults(config.trafficMode || 'normal', config.gateNumber));
+    }
+  }, [
+    config.executionMode,
+    config.trafficMode,
+    config.syncTrafficModeFromServer,
+    config.gateNumber,
+  ]);
+
+  // Load static/semi-static GET /api/Kiosk/Config and /Branches (decoupled from camera rotation changes)
   useEffect(() => {
     let active = true;
+    const cfgSnapshot: GateConfig = {
+      ...config,
+      kioskApiBase: config.kioskApiBase,
+      signalServer: config.signalServer,
+      gateNumber: config.gateNumber,
+      executionMode: config.executionMode,
+    };
 
-    const loadAll = async () => {
-      const [cfgRes, brRes, tmRes] = await Promise.all([
-        fetchKioskConfig(config),
-        fetchKioskBranches(config),
-        fetchKioskTrafficMode(config),
+    const loadCatalog = async () => {
+      const [cfgRes, brRes] = await Promise.all([
+        fetchKioskConfig(cfgSnapshot),
+        fetchKioskBranches(cfgSnapshot),
       ]);
       if (!active) return;
       if (cfgRes.ok && cfgRes.data?.branchName) {
@@ -250,68 +359,304 @@ export function AutoKioskScreen({
       if (brRes.ok && brRes.branches.length > 0) {
         setBranches(brRes.branches);
       }
-      if (config.executionMode === 'simulation' || config.syncTrafficModeFromServer === false) {
-        setTrafficModeConfig(getTrafficModeDefaults(config.trafficMode || 'normal', config.gateNumber));
-      } else if (tmRes.ok) {
-        setTrafficModeConfig(tmRes.data);
+    };
+
+    void loadCatalog();
+    return () => {
+      active = false;
+    };
+  }, [
+    config.executionMode,
+    config.kioskApiBase,
+    config.signalServer,
+    config.gateNumber,
+    config.branchName,
+  ]);
+
+  // Live automatic TrafficMode sync: instant SignalR (/message) push via SSE + 5s backup polling
+  useEffect(() => {
+    let active = true;
+    if (config.executionMode !== 'live' || config.syncTrafficModeFromServer === false) {
+      return;
+    }
+
+    const syncSnapshot: GateConfig = {
+      ...config,
+      kioskApiBase: config.kioskApiBase,
+      signalServer: config.signalServer,
+      gateNumber: config.gateNumber,
+      executionMode: config.executionMode,
+      trafficMode: config.trafficMode,
+      syncTrafficModeFromServer: config.syncTrafficModeFromServer,
+    };
+
+    const applyServerMode = (nextMode: KioskTrafficModeConfig, sourceLabel = 'سرور') => {
+      if (stageRef.current === 'verifying' || stageRef.current === 'gate_open') {
+        pendingServerTrafficModeRef.current = nextMode;
+        return;
+      }
+      pendingServerTrafficModeRef.current = null;
+      setTrafficModeConfig((prev) => {
+        if (
+          prev.kioskTrafficMode === nextMode.kioskTrafficMode &&
+          prev.modeCode === nextMode.modeCode &&
+          prev.gateNumber === nextMode.gateNumber
+        ) {
+          return prev;
+        }
+        onLog(
+          'INFO',
+          `حالت تردد کیوسک از ${sourceLabel} به‌روزرسانی شد: ${getTrafficModeLabel(nextMode.kioskTrafficMode)}`
+        );
+        return nextMode;
+      });
+    };
+
+    const pollServerTrafficMode = async (isInitial: boolean) => {
+      if (!active || trafficPollInFlightRef.current) return;
+      trafficPollInFlightRef.current = true;
+      try {
+        const tmRes = await fetchKioskTrafficMode(syncSnapshot);
+        if (!active) return;
+        if (tmRes.ok) {
+          applyServerMode(tmRes.data, 'استعلام سرور');
+        } else if (isInitial) {
+          const resolved = resolveEffectiveTrafficMode({
+            executionMode: syncSnapshot.executionMode,
+            configuredMode: syncSnapshot.trafficMode,
+            syncFromServer: syncSnapshot.syncTrafficModeFromServer,
+            gateNumber: syncSnapshot.gateNumber,
+            serverResult: tmRes,
+          });
+          applyServerMode(resolved, 'تنظیمات اولیه');
+        }
+      } finally {
+        trafficPollInFlightRef.current = false;
       }
     };
 
-    void loadAll();
+    // 1) Subscribe to instant SignalR (/message) push stream via server bridge
+    let eventSource: EventSource | null = null;
+    if (typeof EventSource !== 'undefined') {
+      const hubUrl = buildSignalRHubUrl(syncSnapshot);
+      const streamUrl = `/api/kiosk/signalr/stream?hubUrl=${encodeURIComponent(
+        hubUrl
+      )}&gateNumber=${encodeURIComponent(syncSnapshot.gateNumber || '1')}`;
+      try {
+        eventSource = new EventSource(streamUrl);
+        eventSource.addEventListener('traffic_mode', (ev: MessageEvent) => {
+          if (!active) return;
+          try {
+            const payload = JSON.parse(String(ev.data || '{}')) as {
+              eventName?: string;
+              data?: KioskTrafficModeConfig;
+            };
+            if (payload.data?.kioskTrafficMode) {
+              applyServerMode(payload.data, `SignalR (${payload.eventName || 'Hub'})`);
+            }
+          } catch {
+            // Ignore malformed SSE payload
+          }
+        });
+        eventSource.addEventListener('status', (ev: MessageEvent) => {
+          if (!active) return;
+          try {
+            const payload = JSON.parse(String(ev.data || '{}')) as {
+              status?: SignalConnectionState;
+            };
+            if (
+              payload.status === 'connected' ||
+              payload.status === 'reconnecting' ||
+              payload.status === 'disconnected'
+            ) {
+              onSignalStateChange?.(payload.status);
+            }
+          } catch {
+            // Ignore malformed status event
+          }
+        });
+      } catch {
+        // Backup polling below guarantees sync even if EventSource fails
+      }
+    }
 
-    // Periodic polling for gate traffic mode changes from central server (15s interval)
-    const pollId = window.setInterval(async () => {
-      if (!active) return;
-      if (config.executionMode !== 'live' || config.syncTrafficModeFromServer === false) return;
-      const tmRes = await fetchKioskTrafficMode(config);
-      if (!active || !tmRes.ok) return;
-      setTrafficModeConfig((prev) => {
-        if (prev.kioskTrafficMode !== tmRes.data.kioskTrafficMode) {
-          onLog(
-            'INFO',
-            `حالت تردد کیوسک از سرور به‌روزرسانی شد: ${getTrafficModeLabel(tmRes.data.kioskTrafficMode)}`
-          );
-        }
-        return tmRes.data;
-      });
-    }, 15000);
+    // 2) Initial query + backup polling every 5s
+    void pollServerTrafficMode(true);
+
+    const pollId = window.setInterval(() => {
+      void pollServerTrafficMode(false);
+    }, 5000);
 
     return () => {
       active = false;
       window.clearInterval(pollId);
+      if (eventSource) {
+        eventSource.close();
+      }
     };
-  }, [config, onLog]);
+  }, [
+    config.executionMode,
+    config.syncTrafficModeFromServer,
+    config.kioskApiBase,
+    config.signalServer,
+    config.gateNumber,
+    config.trafficMode,
+    onLog,
+    onSignalStateChange,
+  ]);
 
-  // Silently attempt live camera attachment (if kiosk hardware has USB webcam)
+  // Automatically detect & attach dual cameras:
+  // 1) Tablet built-in front camera (face)
+  // 2) Connected external USB webcam (National ID card)
   useEffect(() => {
     let cancelled = false;
-    if (!navigator.mediaDevices?.getUserMedia) return;
-
-    navigator.mediaDevices
-      .getUserMedia({ video: { facingMode: 'user', width: 1280, height: 720 } })
-      .then((stream) => {
-        if (cancelled) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
+    let recheckTimer: number | undefined;
+    const stopStreamTracks = (stream: MediaStream | null) => {
+      if (!stream) return;
+      stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // ignore track stop error
         }
-        streamRef.current = stream;
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-        }
-        setWebcamReady(true);
-      })
-      .catch(() => {
-        if (!cancelled) setWebcamReady(false);
       });
+    };
+
+    const syncCameras = async () => {
+      if (!navigator.mediaDevices?.getUserMedia || !navigator.mediaDevices?.enumerateDevices) {
+        if (!cancelled) {
+          setWebcamReady(false);
+          setMadrakReady(false);
+          setCameraAccessNote('مرورگر از شناسایی خودکار دوربین پشتیبانی نمی‌کند');
+        }
+        return;
+      }
+
+      // Stop current streams briefly before re-opening so Windows/USB exclusive locks stay clean
+      stopStreamTracks(streamRef.current);
+      streamRef.current = null;
+      stopStreamTracks(madrakStreamRef.current);
+      madrakStreamRef.current = null;
+
+      const opened = await openDualKioskCameras({
+        faceCameraIndex: config.faceCameraIndex,
+        madrakCameraIndex: config.madrakCameraIndex,
+        swapDualCameras: config.swapDualCameras,
+      });
+
+      if (cancelled) {
+        stopStreamTracks(opened.faceStream);
+        stopStreamTracks(opened.madrakStream);
+        return;
+      }
+
+      streamRef.current = opened.faceStream;
+      madrakStreamRef.current = opened.madrakStream;
+      setActiveFaceStream(opened.faceStream);
+      setActiveMadrakStream(opened.madrakStream);
+
+      const hasFace = Boolean(opened.faceStream);
+      const hasMadrak = Boolean(opened.madrakStream);
+      webcamReadyRef.current = hasFace;
+      madrakReadyRef.current = hasMadrak;
+      camerasProbedRef.current = true;
+      setWebcamReady(hasFace);
+      setMadrakReady(hasMadrak);
+      setFaceCamLabel(opened.faceLabel);
+      setMadrakCamLabel(opened.madrakLabel);
+      setCameraAccessNote(
+        !hasFace
+          ? opened.permissionError || 'دوربین چهره تبلت یافت نشد — در انتظار اتصال دوربین...'
+          : !hasMadrak && config.executionMode === 'live'
+            ? 'دوربین چهره متصل است؛ وب‌کم USB کارت ملی هنوز شناسایی نشده است.'
+            : ''
+      );
+
+      if (videoRef.current) {
+        videoRef.current.srcObject = opened.faceStream;
+        if (opened.faceStream) {
+          void videoRef.current.play().catch(() => {});
+        }
+      }
+      if (madrakVideoRef.current) {
+        madrakVideoRef.current.srcObject = opened.madrakStream;
+        if (opened.madrakStream) {
+          void madrakVideoRef.current.play().catch(() => {});
+        }
+      }
+      if (madrakPreviewVideoRef.current) {
+        madrakPreviewVideoRef.current.srcObject = opened.madrakStream;
+        if (opened.madrakStream) {
+          void madrakPreviewVideoRef.current.play().catch(() => {});
+        }
+      }
+
+      if (hasFace || hasMadrak) {
+        onLog(
+          'INFO',
+          `شناسایی خودکار دوربین‌ها: چهره (${opened.faceLabel || 'متصل نیست'}) · کارت ملی (${opened.madrakLabel || 'متصل نیست'})`
+        );
+      }
+    };
+
+    void syncCameras();
+
+    const handleDeviceChange = () => {
+      if (recheckTimer) window.clearTimeout(recheckTimer);
+      recheckTimer = window.setTimeout(() => {
+        if (!cancelled) {
+          void syncCameras();
+        }
+      }, 500);
+    };
+
+    navigator.mediaDevices?.addEventListener?.('devicechange', handleDeviceChange);
 
     return () => {
       cancelled = true;
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
-        streamRef.current = null;
-      }
+      if (recheckTimer) window.clearTimeout(recheckTimer);
+      navigator.mediaDevices?.removeEventListener?.('devicechange', handleDeviceChange);
+      stopStreamTracks(streamRef.current);
+      streamRef.current = null;
+      stopStreamTracks(madrakStreamRef.current);
+      madrakStreamRef.current = null;
     };
-  }, []);
+  }, [
+    config.faceCameraIndex,
+    config.madrakCameraIndex,
+    config.swapDualCameras,
+    config.executionMode,
+    cameraRefreshNonce,
+    onLog,
+  ]);
+
+  // Keep video elements bound across stage transitions / cycle restarts
+  useEffect(() => {
+    if (
+      videoRef.current &&
+      streamRef.current &&
+      videoRef.current.srcObject !== streamRef.current
+    ) {
+      videoRef.current.srcObject = streamRef.current;
+      void videoRef.current.play().catch(() => {});
+    }
+    if (
+      madrakVideoRef.current &&
+      madrakStreamRef.current &&
+      madrakVideoRef.current.srcObject !== madrakStreamRef.current
+    ) {
+      madrakVideoRef.current.srcObject = madrakStreamRef.current;
+      void madrakVideoRef.current.play().catch(() => {});
+    }
+    if (
+      madrakPreviewVideoRef.current &&
+      madrakStreamRef.current &&
+      madrakPreviewVideoRef.current.srcObject !== madrakStreamRef.current
+    ) {
+      madrakPreviewVideoRef.current.srcObject = madrakStreamRef.current;
+      void madrakPreviewVideoRef.current.play().catch(() => {});
+    }
+  }, [stage, webcamReady, madrakReady, cameraModalOpen]);
 
   // Optional technician keyboard shortcut (Ctrl+Shift+M) if a service keyboard is ever plugged in
   useEffect(() => {
@@ -419,14 +764,26 @@ export function AutoKioskScreen({
     gateRelayFailed,
   ]);
 
+  const clearActionResetTimer = useCallback(() => {
+    if (actionResetTimerRef.current !== null) {
+      window.clearTimeout(actionResetTimerRef.current);
+      actionResetTimerRef.current = null;
+    }
+  }, []);
+
   const restartCycle = useCallback(() => {
+    clearActionResetTimer();
     pipelineTokenRef.current += 1;
     bestFaceRef.current = null;
+    lastFaceRectRef.current = null;
     sendingLockRef.current = false;
     madrakHasFrameRef.current = false;
     autoGuardTriggeredRef.current = false;
     setFastSubmitting(false);
     setCapturedCount(0);
+    setFaceHint('no_face');
+    setFaceHintText('لطفاً مقابل دوربین در مرکز کادر بایستید');
+    setCardDetectedNotice(false);
     setVerifyData(null);
     setSelectedRecord(null);
     setSelectedVisualMeta(null);
@@ -438,7 +795,26 @@ export function AutoKioskScreen({
     setPrintWarning('');
     setStage(activeTrafficMode === 'fast_2' ? 'fast_button_ready' : 'detecting_face');
     setCycleId((c) => c + 1);
-  }, [activeTrafficMode]);
+  }, [activeTrafficMode, clearActionResetTimer]);
+
+  const scheduleModalSafeReset = useCallback(
+    (delayMs: number, expectedToken: number) => {
+      clearActionResetTimer();
+      const pollReset = (waitMs: number) => {
+        actionResetTimerRef.current = window.setTimeout(() => {
+          actionResetTimerRef.current = null;
+          if (!mountedRef.current || pipelineTokenRef.current !== expectedToken) return;
+          if (operatorMenuRef.current) {
+            pollReset(300);
+            return;
+          }
+          restartCycle();
+        }, waitMs);
+      };
+      pollReset(delayMs);
+    },
+    [clearActionResetTimer, restartCycle]
+  );
 
   // Reset immediately when switching between Page 1 / Page 2 or changing TrafficMode
   useEffect(() => {
@@ -449,40 +825,25 @@ export function AutoKioskScreen({
 
   const captureSingleFaceFrame = useCallback(
     async (frameIndex: number): Promise<CapturedFaceCandidate | 'corrupted'> => {
-      if (webcamReady && videoRef.current && videoRef.current.videoWidth > 0) {
-        const video = videoRef.current;
-        const fullCanvas = document.createElement('canvas');
-        fullCanvas.width = video.videoWidth;
-        fullCanvas.height = video.videoHeight;
-        const fctx = fullCanvas.getContext('2d');
-        if (fctx) {
-          fctx.translate(fullCanvas.width, 0);
-          fctx.scale(-1, 1);
-          fctx.drawImage(video, 0, 0);
+      if (webcamReadyRef.current && videoRef.current && videoRef.current.videoWidth > 0) {
+        const candidate = captureSharpFaceCandidate(
+          videoRef.current,
+          frameIndex,
+          lastFaceRectRef.current,
+          faceRotationRef.current
+        );
+        const probeCanvas = document.createElement('canvas');
+        probeCanvas.width = 64;
+        probeCanvas.height = 48;
+        const pctx = probeCanvas.getContext('2d');
+        if (pctx) {
+          pctx.drawImage(videoRef.current, 0, 0, 64, 48);
+          const metrics = computeCanvasMetrics(probeCanvas);
+          if (isFrameCorrupted(metrics.meanBrightness, 10)) {
+            return 'corrupted';
+          }
         }
-        const metrics = computeCanvasMetrics(fullCanvas);
-        if (isFrameCorrupted(metrics.meanBrightness, 10)) {
-          return 'corrupted';
-        }
-        const cropCanvas = document.createElement('canvas');
-        const cw = Math.round(fullCanvas.width * 0.42);
-        const ch = Math.round(fullCanvas.height * 0.56);
-        const cx = Math.round((fullCanvas.width - cw) / 2);
-        const cy = Math.round((fullCanvas.height - ch) / 2);
-        cropCanvas.width = cw;
-        cropCanvas.height = ch;
-        const cctx = cropCanvas.getContext('2d');
-        if (cctx) {
-          cctx.drawImage(fullCanvas, cx, cy, cw, ch, 0, 0, cw, ch);
-        }
-        const cropMetrics = computeCanvasMetrics(cropCanvas);
-        return {
-          id: frameIndex,
-          fullDataUrl: fullCanvas.toDataURL('image/jpeg', 0.85),
-          cropDataUrl: cropCanvas.toDataURL('image/jpeg', 0.9),
-          sharpness: cropMetrics.sharpness,
-          timestamp: getTimeNow(),
-        };
+        return candidate;
       }
 
       const jitter = (frameIndex - 3) * 0.004;
@@ -503,26 +864,23 @@ export function AutoKioskScreen({
         timestamp: getTimeNow(),
       };
     },
-    [webcamReady]
+    []
   );
 
   const actuateGate = useCallback(
     async (
-      alreadyOpenedByVerify?: boolean
+      alreadyOpenedByVerify?: boolean,
+      relayOverride?: { relayIp?: string; relayNum?: number }
     ): Promise<{ ok: boolean; error?: string; userMessage: string }> => {
-      if (
-        config.apiMode === 'kiosk_v2' &&
-        !config.openGateLocal &&
-        alreadyOpenedByVerify === true
-      ) {
-        onLog('INFO', 'درب گیت توسط سرور مرکزی (Verify) بازگشایی شد.');
+      if (!config.openGateLocal && alreadyOpenedByVerify === true) {
+        onLog('INFO', 'درب گیت توسط سرور مرکزی بازگشایی شد.');
         return {
           ok: true,
           userMessage: 'درب گیت باز شد · لطفاً عبور کنید',
         };
       }
       const gateUrl = buildOpenGateUrl(config);
-      const res = await triggerOpenGate(config);
+      const res = await triggerOpenGate(config, relayOverride);
       const transition = decideOpenGateTransition({
         verifyApproved: true,
         gateOpenedByServer: false,
@@ -532,7 +890,7 @@ export function AutoKioskScreen({
 
       onTrace({
         method: res.method,
-        url: gateUrl,
+        url: res.url || gateUrl,
         detail: `بازگشایی خودکار گیت (${variant})`,
         status: res.ok ? 'ok' : 'error',
         responsePreview: res.ok ? 'HTTP 200 OK' : res.error,
@@ -540,7 +898,7 @@ export function AutoKioskScreen({
       onLog(
         transition.relayState === 'opened' ? 'INFO' : 'ERROR',
         transition.relayState === 'opened'
-          ? `درب گیت باز شد (${gateUrl})`
+          ? `درب گیت باز شد (${res.url || gateUrl})`
           : `خطا در بازگشایی گیت: ${transition.userMessage}`
       );
 
@@ -570,6 +928,91 @@ export function AutoKioskScreen({
       }
     };
 
+    const waitForSteadyLiveFace = async (): Promise<boolean> => {
+      let steadyPassTicks = 0;
+      while (!isStale()) {
+        await waitWhileModalOpen();
+        if (isStale()) return false;
+
+        if (!webcamReadyRef.current || !videoRef.current || videoRef.current.videoWidth < 16) {
+          await sleep(180);
+          continue;
+        }
+
+        const check = await evaluateLiveFaceVideoFrame(
+          videoRef.current,
+          config.faceCenterThreshold,
+          faceRotationRef.current
+        );
+        if (isStale()) return false;
+
+        setFaceHint(check.hint);
+        setFaceHintText(check.hintTextFa);
+        lastFaceRectRef.current = check.faceRect;
+
+        if (check.passed) {
+          steadyPassTicks += 1;
+          if (steadyPassTicks >= 2) {
+            return true;
+          }
+        } else {
+          steadyPassTicks = 0;
+        }
+
+        await sleep(150);
+      }
+      return false;
+    };
+
+    const waitAndCaptureCardFromWebcam = async (
+      videoEl: HTMLVideoElement,
+      startManualCount: number
+    ): Promise<{ fullDataUrl: string; cropDataUrl: string; sharpness: number } | null> => {
+      // Allow USB card webcam auto-exposure to settle after switching to National ID prompt
+      await sleep(450);
+      if (isStale()) return null;
+
+      let baseline = sampleVideoRgba(videoEl);
+      let retries = 0;
+      while (!baseline && retries < 14 && !isStale()) {
+        await sleep(150);
+        baseline = sampleVideoRgba(videoEl);
+        retries += 1;
+      }
+
+      let cardSteadyTicks = 0;
+      while (!isStale()) {
+        await waitWhileModalOpen();
+        if (isStale()) return null;
+
+        if (manualCardConfirmRef.current !== startManualCount) {
+          break;
+        }
+
+        if (baseline) {
+          const slot = evaluateLiveMadrakVideoFrame(videoEl, baseline);
+          if (slot.detected) {
+            cardSteadyTicks += 1;
+            setCardDetectedNotice(true);
+            if (cardSteadyTicks >= 2) break;
+          } else {
+            cardSteadyTicks = 0;
+            setCardDetectedNotice(false);
+          }
+        }
+
+        await sleep(240);
+      }
+      if (isStale()) return null;
+
+      if (sendingLockRef.current || madrakHasFrameRef.current) return null;
+      sendingLockRef.current = true;
+      madrakHasFrameRef.current = true;
+      setStage('verifying');
+
+      return captureMadrakImagesFromVideo(videoEl, madrakRotationRef.current);
+    };
+
     const runAutomaticPipeline = async () => {
       // Mode fast_2 (Touch "دریافت شماره" button): wait on fast_button_ready without camera/card scan
       if (activeTrafficMode === 'fast_2') {
@@ -578,49 +1021,133 @@ export function AutoKioskScreen({
       }
 
       try {
-        // Step 1A: Visitor steps in front of the kiosk -> automatic face alignment
-        await sleep(1600);
-        await waitWhileModalOpen();
+        // Step 1A: Wait for initial dual-camera auto-detection probe, then patiently hold detecting_face
+        // until a real, centered, sharp, well-lit face photo is captured.
+        setStage('detecting_face');
+        setCapturedCount(0);
+
+        let probeWaitMs = 0;
+        while (!isStale() && !camerasProbedRef.current && probeWaitMs < 2500) {
+          await sleep(80);
+          probeWaitMs += 80;
+        }
         if (isStale()) return;
 
-        // Step 1B: Automatic 5-frame sharpness capture + FaceSimilarityService consistency check
-        setStage('capturing_face');
-        const frames: CapturedFaceCandidate[] = [];
-        const similarityScores: number[] = [];
-        for (let i = 1; i <= 5; i++) {
-          await sleep(260);
-          if (isStale()) return;
-          const candidate = await captureSingleFaceFrame(i);
-          if (candidate === 'corrupted') {
-            setRejectReason('تصویر دوربین واضح نیست؛ لطفاً مجدداً مقابل دوربین قرار بگیرید');
-            setStage('rejected');
-            setConsecutiveFailures((prev) => {
-              const next = prev + 1;
-              if (
-                shouldAutoTriggerGuardAlert({
-                  consecutiveFailures: next,
-                  idleSecondsInStage: 0,
-                })
-              ) {
-                void triggerGuardHelp('consecutive_failures', next);
-              }
-              return next;
-            });
-            await sleep(4200);
+        while (!isStale() && config.executionMode === 'live' && !webcamReadyRef.current) {
+          setFaceHint('no_face');
+          setFaceHintText('در انتظار اتصال یا مجوز دوربین چهره تبلت...');
+          await sleep(400);
+        }
+        if (isStale()) return;
+
+        let frames: CapturedFaceCandidate[] = [];
+        let similarityScores: number[] = [];
+
+        if (webcamReadyRef.current) {
+          const readyToCapture = await waitForSteadyLiveFace();
+          if (!readyToCapture || isStale()) return;
+
+          // Step 1B: Collect 5 high-quality sharp face frames; if person leaves/moves, return to detecting_face
+          setStage('capturing_face');
+          let consecutiveMisses = 0;
+
+          while (!isStale() && frames.length < 5) {
             await waitWhileModalOpen();
-            if (!cancelled && mountedRef.current) restartCycle();
-            return;
-          }
-          if (frames.length > 0) {
-            similarityScores.push(
-              evaluateFaceFrameSimilarity(
-                candidate.sharpness,
-                frames[frames.length - 1].sharpness
-              )
+            if (isStale()) return;
+            await sleep(190);
+            if (isStale()) return;
+
+            if (!webcamReadyRef.current || !videoRef.current || videoRef.current.videoWidth < 16) {
+              continue;
+            }
+
+            const check = await evaluateLiveFaceVideoFrame(
+              videoRef.current,
+              config.faceCenterThreshold,
+              faceRotationRef.current
             );
+            if (isStale()) return;
+
+            setFaceHint(check.hint);
+            setFaceHintText(check.hintTextFa);
+            lastFaceRectRef.current = check.faceRect;
+
+            if (!check.passed) {
+              consecutiveMisses += 1;
+              if (consecutiveMisses >= 3) {
+                frames = [];
+                similarityScores = [];
+                consecutiveMisses = 0;
+                setCapturedCount(0);
+                setStage('detecting_face');
+
+                const reacquired = await waitForSteadyLiveFace();
+                if (!reacquired || isStale()) return;
+                setStage('capturing_face');
+              }
+              continue;
+            }
+
+            consecutiveMisses = 0;
+            const candidate = captureSharpFaceCandidate(
+              videoRef.current,
+              frames.length + 1,
+              check.faceRect,
+              faceRotationRef.current
+            );
+            if (frames.length > 0) {
+              similarityScores.push(
+                evaluateFaceFrameSimilarity(
+                  candidate.sharpness,
+                  frames[frames.length - 1].sharpness
+                )
+              );
+            }
+            frames.push(candidate);
+            setCapturedCount(frames.length);
           }
-          frames.push(candidate);
-          setCapturedCount(i);
+        } else {
+          // Simulation fallback (headless preview with no physical camera connected)
+          await sleep(1600);
+          await waitWhileModalOpen();
+          if (isStale()) return;
+
+          setStage('capturing_face');
+          for (let i = 1; i <= 5; i++) {
+            await sleep(260);
+            if (isStale()) return;
+            const candidate = await captureSingleFaceFrame(i);
+            if (candidate === 'corrupted') {
+              setRejectReason('تصویر دوربین واضح نیست؛ لطفاً مجدداً مقابل دوربین قرار بگیرید');
+              setStage('rejected');
+              setConsecutiveFailures((prev) => {
+                const next = prev + 1;
+                if (
+                  shouldAutoTriggerGuardAlert({
+                    consecutiveFailures: next,
+                    idleSecondsInStage: 0,
+                  })
+                ) {
+                  void triggerGuardHelp('consecutive_failures', next);
+                }
+                return next;
+              });
+              await sleep(4200);
+              await waitWhileModalOpen();
+              if (!cancelled && mountedRef.current) restartCycle();
+              return;
+            }
+            if (frames.length > 0) {
+              similarityScores.push(
+                evaluateFaceFrameSimilarity(
+                  candidate.sharpness,
+                  frames[frames.length - 1].sharpness
+                )
+              );
+            }
+            frames.push(candidate);
+            setCapturedCount(i);
+          }
         }
 
         const avgSim =
@@ -635,7 +1162,7 @@ export function AutoKioskScreen({
         bestFaceRef.current = best.best;
         onLog(
           'INFO',
-          `چهره مراجع به‌صورت خودکار ثبت شد (فریم #${best.best.id} · همگنی فریم‌ها: ${toPersianNumbers(avgSim)}٪).`
+          `چهره باکیفیت مراجع ثبت شد (فریم #${best.best.id} · وضوح: ${toPersianNumbers(best.best.sharpness)} · همگنی: ${toPersianNumbers(avgSim)}٪).`
         );
 
         // =====================================================================
@@ -705,7 +1232,7 @@ export function AutoKioskScreen({
             relayIp: entry.relayIp,
             relayNum: entry.relayNum,
             printedAt: entry.printedAt,
-            gateOpened: entry.shouldOpenGate,
+            gateOpened: Boolean(entry.gateOpened ?? entry.shouldOpenGate),
           });
           onLog(
             'INFO',
@@ -740,8 +1267,11 @@ export function AutoKioskScreen({
 
           if (isStale()) return;
 
-          if (entry.shouldOpenGate) {
-            const gateRes = await actuateGate(false);
+          if (entry.shouldOpenGate || entry.gateOpened) {
+            const gateRes = await actuateGate(Boolean(entry.gateOpened), {
+              relayIp: entry.relayIp,
+              relayNum: entry.relayNum,
+            });
             if (isStale()) return;
             if (!gateRes.ok) {
               setGateRelayFailed(true);
@@ -756,30 +1286,74 @@ export function AutoKioskScreen({
           setStage('gate_open');
           await sleep(5500);
           await waitWhileModalOpen();
-          if (!cancelled && mountedRef.current) restartCycle();
+          if (!cancelled && mountedRef.current && myToken === pipelineTokenRef.current) {
+            restartCycle();
+          }
           return;
         }
 
         // =====================================================================
-        // NORMAL MODE: Step 2 -> National ID card in slot -> Verify
+        // NORMAL MODE: Step 2 -> ONLY AFTER suitable face captured, show National ID prompt
         // =====================================================================
+        setCardDetectedNotice(false);
         setStage('awaiting_card');
-        await sleep(5200);
         await waitWhileModalOpen();
         if (isStale()) return;
 
-        // Step 3: Biometric verification + PatternClassifier/ImageMatcher + safe lock guards
-        if (sendingLockRef.current || madrakHasFrameRef.current) return;
-        sendingLockRef.current = true;
-        madrakHasFrameRef.current = true;
+        let docImages: { fullDataUrl: string; cropDataUrl: string; sharpness: number } | null =
+          null;
+        const startManualCount = manualCardConfirmRef.current;
 
-        setStage('verifying');
-        const docImages = await imageUrlToCroppedDataUrls(
-          CARD_SAMPLE_URL,
-          { rx: 0.23, ry: 0.4, rw: 0.16, rh: 0.34 },
-          autoNormalizeCardAngle(config.madrakCameraRotationCart)
-        );
-        if (isStale()) return;
+        if (madrakReadyRef.current && madrakVideoRef.current) {
+          docImages = await waitAndCaptureCardFromWebcam(
+            madrakVideoRef.current,
+            startManualCount
+          );
+          if (!docImages || isStale()) return;
+        } else if (config.executionMode === 'live') {
+          while (
+            !isStale() &&
+            !madrakReadyRef.current &&
+            manualCardConfirmRef.current === startManualCount
+          ) {
+            await sleep(300);
+          }
+          if (isStale()) return;
+
+          if (madrakReadyRef.current && madrakVideoRef.current) {
+            docImages = await waitAndCaptureCardFromWebcam(
+              madrakVideoRef.current,
+              startManualCount
+            );
+            if (!docImages || isStale()) return;
+          } else {
+            if (sendingLockRef.current || madrakHasFrameRef.current) return;
+            sendingLockRef.current = true;
+            madrakHasFrameRef.current = true;
+            setStage('verifying');
+            docImages = await imageUrlToCroppedDataUrls(
+              CARD_SAMPLE_URL,
+              { rx: 0.23, ry: 0.4, rw: 0.16, rh: 0.34 },
+              madrakRotationRef.current
+            );
+          }
+        } else {
+          // Simulation mode without USB card webcam
+          await sleep(4200);
+          await waitWhileModalOpen();
+          if (isStale()) return;
+
+          if (sendingLockRef.current || madrakHasFrameRef.current) return;
+          sendingLockRef.current = true;
+          madrakHasFrameRef.current = true;
+          setStage('verifying');
+          docImages = await imageUrlToCroppedDataUrls(
+            CARD_SAMPLE_URL,
+            { rx: 0.23, ry: 0.4, rw: 0.16, rh: 0.34 },
+            madrakRotationRef.current
+          );
+        }
+        if (isStale() || !docImages) return;
 
         const docEval = evaluateCapturedDocumentFeatures({
           sharpness: docImages.sharpness,
@@ -904,7 +1478,9 @@ export function AutoKioskScreen({
           setStage('gate_open');
           await sleep(6500);
           await waitWhileModalOpen();
-          if (!cancelled && mountedRef.current) restartCycle();
+          if (!cancelled && mountedRef.current && myToken === pipelineTokenRef.current) {
+            restartCycle();
+          }
           return;
         }
 
@@ -1000,6 +1576,8 @@ export function AutoKioskScreen({
     if (fastSubmitting) return;
     if (!markTouchAccepted()) return;
 
+    const startToken = pipelineTokenRef.current;
+    clearActionResetTimer();
     setFastSubmitting(true);
     setPrintWarning('');
     setGateRelayFailed(false);
@@ -1012,6 +1590,8 @@ export function AutoKioskScreen({
         trafficMode: 'fast_2',
       });
       const res = await submitKioskTrafficEntry(config, payload);
+      if (!mountedRef.current || pipelineTokenRef.current !== startToken) return;
+
       onTrace({
         method: 'POST',
         url: res.url,
@@ -1025,9 +1605,19 @@ export function AutoKioskScreen({
         setRejectReason(msg);
         setStage('rejected');
         onLog('WARN', `خطا در تردد سریع ۲: ${msg}`);
-        window.setTimeout(() => {
-          if (mountedRef.current) restartCycle();
-        }, 4000);
+        setConsecutiveFailures((prev) => {
+          const next = prev + 1;
+          if (
+            shouldAutoTriggerGuardAlert({
+              consecutiveFailures: next,
+              idleSecondsInStage: 0,
+            })
+          ) {
+            void triggerGuardHelp('consecutive_failures', next);
+          }
+          return next;
+        });
+        scheduleModalSafeReset(4000, startToken);
         return;
       }
 
@@ -1046,7 +1636,7 @@ export function AutoKioskScreen({
         relayIp: entry.relayIp,
         relayNum: entry.relayNum,
         printedAt: entry.printedAt,
-        gateOpened: entry.shouldOpenGate,
+        gateOpened: Boolean(entry.gateOpened ?? entry.shouldOpenGate),
       });
 
       onLog(
@@ -1070,6 +1660,7 @@ export function AutoKioskScreen({
           madrakType: 'Cart',
         };
         const printRes = await safePrintAppointment(config, receiptForPrint);
+        if (!mountedRef.current || pipelineTokenRef.current !== startToken) return;
         const printIso = decidePrintIsolation({
           printOk: printRes.printed,
           printError: printRes.error,
@@ -1080,8 +1671,12 @@ export function AutoKioskScreen({
         }
       }
 
-      if (entry.shouldOpenGate) {
-        const gateRes = await actuateGate(false);
+      if (entry.shouldOpenGate || entry.gateOpened) {
+        const gateRes = await actuateGate(Boolean(entry.gateOpened), {
+          relayIp: entry.relayIp,
+          relayNum: entry.relayNum,
+        });
+        if (!mountedRef.current || pipelineTokenRef.current !== startToken) return;
         if (!gateRes.ok) {
           setGateRelayFailed(true);
           setGateRelayError(gateRes.error || gateRes.userMessage);
@@ -1090,11 +1685,11 @@ export function AutoKioskScreen({
       }
 
       setStage('gate_open');
-      window.setTimeout(() => {
-        if (mountedRef.current) restartCycle();
-      }, 5500);
+      scheduleModalSafeReset(5500, startToken);
     } finally {
-      setFastSubmitting(false);
+      if (mountedRef.current) {
+        setFastSubmitting(false);
+      }
     }
   };
 
@@ -1208,8 +1803,11 @@ export function AutoKioskScreen({
         onLog('WARN', `PrintAppointment Warning (Isolated): ${printIso.printerWarning}`);
       }
 
+      const startToken = pipelineTokenRef.current;
+
       // Strictly verify OpenGate relay response before showing green entry screen
       const gateRes = await actuateGate(verifyData.gateOpened);
+      if (!mountedRef.current || pipelineTokenRef.current !== startToken) return;
       if (!gateRes.ok) {
         setGateRelayFailed(true);
         setGateRelayError(gateRes.error || gateRes.userMessage);
@@ -1217,16 +1815,13 @@ export function AutoKioskScreen({
       }
 
       setStage('gate_open');
-
-      window.setTimeout(() => {
-        if (mountedRef.current) {
-          restartCycle();
-        }
-      }, 6500);
+      scheduleModalSafeReset(6500, startToken);
     } finally {
       sendingLockRef.current = false;
       madrakHasFrameRef.current = false;
-      setSubmittingBranchId('');
+      if (mountedRef.current) {
+        setSubmittingBranchId('');
+      }
     }
   };
 
@@ -1323,17 +1918,45 @@ export function AutoKioskScreen({
       className="relative flex h-dvh w-screen select-none flex-col overflow-hidden bg-[#050914] text-slate-50"
       data-auto-kiosk-variant={variant}
       data-auto-kiosk-stage={stage}
+      data-traffic-mode={activeTrafficMode}
+      data-face-cam-ready={webcamReady ? 'true' : 'false'}
+      data-madrak-cam-ready={madrakReady ? 'true' : 'false'}
+      data-face-cam-label={faceCamLabel}
+      data-madrak-cam-label={madrakCamLabel}
+      data-face-rotation={String(normFaceDeg)}
+      data-madrak-rotation={String(normalizedCardDeg)}
+      data-face-hint={faceHint}
     >
-      {/* Top-Left Corner Controls: Operator Menu + Live Server Status + Calm Voice Mute Toggle */}
+      {/* Keep connected USB card webcam stream warmed cleanly across all stages for instant frame diffing */}
+      <video
+        ref={madrakVideoRef}
+        autoPlay
+        playsInline
+        muted
+        aria-hidden="true"
+        className="pointer-events-none fixed bottom-0 left-0 h-2 w-2 opacity-0"
+      />
+      {/* Top-Left Corner Controls: Operator Menu + Live Dual-Camera Rotation + Voice + Server Status + Fullscreen */}
       <div className="fixed top-4 left-4 z-40 flex items-center gap-2">
         <button
           type="button"
           onClick={() => setOperatorMenuOpen(true)}
           aria-label="تنظیم نوع تردد و محل مراجعه"
           title="انتخاب نوع تردد و محل مراجعه"
-          className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-700/40 bg-slate-900/50 text-slate-300 opacity-35 backdrop-blur-sm transition-opacity hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+          className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-700/40 bg-slate-900/50 text-slate-300 opacity-45 backdrop-blur-sm transition-opacity hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
         >
           <LayoutGrid className="h-4 w-4" aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setCameraModalOpen(true)}
+          aria-label="نمایش زنده و تنظیم چرخش دوربین فیس و مدارک"
+          title="نمایش زنده دوربین چهره و مدارک و تنظیم چرخش"
+          className="flex h-10 items-center gap-1.5 rounded-full border border-amber-400/50 bg-slate-900/80 px-3 text-xs font-extrabold text-amber-200 backdrop-blur-sm transition-colors hover:border-amber-300 hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+        >
+          <Camera className="h-4 w-4 text-amber-400" aria-hidden="true" />
+          <span className="hidden sm:inline">دوربین‌ها و چرخش</span>
         </button>
 
         <button
@@ -1486,15 +2109,17 @@ export function AutoKioskScreen({
           ===================================================================== */}
       {(stage === 'detecting_face' || stage === 'capturing_face') && (
         <div className="relative flex h-full w-full items-center justify-center">
-          {/* Full-bleed optical camera feed */}
+          {/* Full-bleed optical camera feed with runtime faceCameraRotation applied */}
           {webcamReady ? (
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted
-              className="absolute inset-0 h-full w-full -scale-x-100 object-cover opacity-90"
-            />
+            <div className="absolute inset-0 flex -scale-x-100 items-center justify-center overflow-hidden opacity-90">
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                className={getCameraVideoRotationClasses(normFaceDeg, 'cover-fullscreen')}
+              />
+            </div>
           ) : (
             <img
               src={VISITOR_SAMPLE_URL}
@@ -1525,6 +2150,11 @@ export function AutoKioskScreen({
                 <span className={`h-3 w-3 rounded-full ${trafficLight.dotClass}`} />
                 <span>{trafficLight.label}</span>
               </div>
+              {activeTrafficMode === 'fast_1' && (
+                <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/50 bg-emerald-500/20 px-3.5 py-1.5 text-xs font-extrabold text-emerald-200 backdrop-blur-md">
+                  <span>تردد سریع ۱ · فقط عکس چهره</span>
+                </div>
+              )}
             </div>
 
             <h1 className="mt-3 text-3xl font-extrabold tracking-tight text-white drop-shadow-md sm:text-4xl">
@@ -1537,21 +2167,53 @@ export function AutoKioskScreen({
                 ? activeTrafficMode === 'fast_1'
                   ? 'در حال ثبت تصویر و صدور فوری نوبت...'
                   : 'در حال ثبت تصویر باکیفیت...'
-                : activeTrafficMode === 'fast_1'
-                  ? 'تردد سریع ۱ · نیاز به کارت ملی نیست'
-                  : 'در صورت فاصله، کمی نزدیک‌تر بیایید'}
+                : webcamReady
+                  ? faceHintText
+                  : cameraAccessNote && config.executionMode === 'live'
+                    ? cameraAccessNote
+                    : activeTrafficMode === 'fast_1'
+                      ? 'تردد سریع ۱ · نیاز به کارت ملی نیست'
+                      : 'در صورت فاصله، کمی نزدیک‌تر بیایید'}
             </p>
           </div>
 
-          {/* Center Biometric Face Alignment Frame + Visual Distance Arrows */}
+          {/* Center Biometric Face Alignment Frame + Dynamic Visual Guidance Arrows */}
           <div className="pointer-events-none relative z-10 flex items-center justify-center">
             <div className="relative -translate-y-10 flex items-center justify-center">
               {stage === 'detecting_face' && (
                 <>
-                  <ArrowDown className="absolute -top-9 h-7 w-7 animate-bounce text-amber-400" aria-hidden="true" />
-                  <ArrowUp className="absolute -bottom-9 h-7 w-7 animate-bounce text-amber-400" aria-hidden="true" />
-                  <ArrowLeft className="absolute -right-10 h-7 w-7 animate-pulse text-amber-400" aria-hidden="true" />
-                  <ArrowRight className="absolute -left-10 h-7 w-7 animate-pulse text-amber-400" aria-hidden="true" />
+                  <ArrowUp
+                    className={`absolute -top-9 h-8 w-8 transition-all ${
+                      faceHint === 'move_up'
+                        ? 'scale-125 animate-bounce text-amber-300 opacity-100'
+                        : 'text-amber-400 opacity-30'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <ArrowDown
+                    className={`absolute -bottom-9 h-8 w-8 transition-all ${
+                      faceHint === 'move_down'
+                        ? 'scale-125 animate-bounce text-amber-300 opacity-100'
+                        : 'text-amber-400 opacity-30'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <ArrowLeft
+                    className={`absolute -left-10 h-8 w-8 transition-all ${
+                      faceHint === 'move_left'
+                        ? 'scale-125 animate-pulse text-amber-300 opacity-100'
+                        : 'text-amber-400 opacity-30'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <ArrowRight
+                    className={`absolute -right-10 h-8 w-8 transition-all ${
+                      faceHint === 'move_right'
+                        ? 'scale-125 animate-pulse text-amber-300 opacity-100'
+                        : 'text-amber-400 opacity-30'
+                    }`}
+                    aria-hidden="true"
+                  />
                 </>
               )}
 
@@ -1614,10 +2276,10 @@ export function AutoKioskScreen({
       )}
 
       {/* =====================================================================
-          STAGE 2: ALL-VISUAL HAND + NATIONAL ID CARD SLOT ANIMATION
+          STAGE 2: NATIONAL ID CARD SLOT ANIMATION + LIVE DOCUMENTS CAMERA VIEW
           ===================================================================== */}
       {stage === 'awaiting_card' && (
-        <div className="relative flex h-full w-full flex-col items-center justify-between bg-[#060B18] px-8 py-10 text-center">
+        <div className="relative flex h-full w-full flex-col items-center justify-between bg-[#060B18] px-6 py-8 text-center sm:px-10">
           <div className="flex flex-col items-center">
             <div
               className={`inline-flex items-center gap-2 rounded-full border px-5 py-1.5 text-sm font-extrabold ${trafficLight.badgeClass}`}
@@ -1626,18 +2288,111 @@ export function AutoKioskScreen({
               <span>{trafficLight.label}</span>
             </div>
 
-            <h1 className="mt-5 max-w-3xl text-3xl font-extrabold leading-snug text-white sm:text-5xl [text-wrap:balance]">
+            <h1 className="mt-4 max-w-3xl text-2xl font-extrabold leading-snug text-white sm:text-4xl [text-wrap:balance]">
               لطفاً کارت ملی خود را در محفظه زیر مانیتور قرار دهید
             </h1>
+            <p className="mt-2 text-sm font-semibold text-amber-200/90 sm:text-base">
+              {cardDetectedNotice
+                ? 'کارت ملی در محفظه شناسایی شد · در حال ثبت تصویر...'
+                : madrakReady
+                  ? `وب‌کم کارت ملی آماده است${madrakCamLabel ? ` (${madrakCamLabel})` : ''}`
+                  : config.executionMode === 'live'
+                    ? 'در انتظار اتصال وب‌کم USB کارت ملی به دستگاه...'
+                    : `تصویر چهره باکیفیت ثبت شد · در انتظار کارت ملی`}
+            </p>
           </div>
 
-          {/* Animated Hand placing National ID into illuminated under-monitor tray */}
-          <HandCardSlotAnimation />
+          {/* Balanced Side-by-Side: Hand/Slot Visual Guide + Prominent Live Rotated Documents Camera View */}
+          <div className="my-3 grid w-full max-w-5xl grid-cols-1 items-center gap-6 lg:grid-cols-2">
+            <div className="flex items-center justify-center">
+              <HandCardSlotAnimation />
+            </div>
 
-          {/* Voice Guidance Caption */}
-          <div className="inline-flex items-center gap-2.5 rounded-full border border-slate-800 bg-slate-900/85 px-5 py-2 text-sm font-semibold text-amber-200">
-            <Volume2 className="h-4 w-4 text-amber-400" aria-hidden="true" />
-            <span>{activeVoiceCaption}</span>
+            <section
+              aria-label="نمای زنده دوربین مدارک"
+              data-awaiting-card-cam-preview="true"
+              className={`flex flex-col overflow-hidden rounded-3xl border-2 bg-slate-950/90 p-3.5 shadow-2xl transition-colors ${
+                cardDetectedNotice ? 'border-emerald-400/80' : 'border-amber-400/45'
+              }`}
+            >
+              <div className="mb-2.5 flex items-center justify-between gap-2 px-1">
+                <div className="flex items-center gap-2">
+                  <CreditCard className="h-4 w-4 text-amber-400" aria-hidden="true" />
+                  <span className="text-xs font-extrabold text-white sm:text-sm">
+                    نمای زنده دوربین مدارک (کارت ملی)
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextDeg = rotateCameraStep90(normalizedCardDeg, 90);
+                    onUpdateConfig?.({ madrakCameraRotationCart: nextDeg });
+                    onLog('INFO', `زاویه دوربین مدارک در زمان اجرا تنظیم شد: ${nextDeg}°`);
+                  }}
+                  aria-label="چرخش ۹۰ درجه دوربین مدارک"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/45 bg-amber-500/15 px-2.5 py-1 text-[11px] font-black text-amber-200 tabular-nums transition-colors hover:bg-amber-500/25"
+                >
+                  <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>چرخش ({toPersianNumbers(normalizedCardDeg)}°)</span>
+                </button>
+              </div>
+
+              <div className="relative flex h-56 w-full items-center justify-center overflow-hidden rounded-2xl border border-slate-800 bg-black sm:h-64">
+                {madrakReady ? (
+                  <video
+                    ref={madrakPreviewVideoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className={getCameraVideoRotationClasses(normalizedCardDeg, 'contain-frame')}
+                  />
+                ) : config.executionMode === 'simulation' ? (
+                  <img
+                    src={CARD_SAMPLE_URL}
+                    alt="نمای دوربین مدارک کیوسک"
+                    referrerPolicy="no-referrer"
+                    className={getCameraVideoRotationClasses(normalizedCardDeg, 'contain-frame')}
+                  />
+                ) : (
+                  <div className="px-6 text-center text-sm font-semibold text-slate-400">
+                    در انتظار اتصال وب‌کم USB مدارک...
+                  </div>
+                )}
+
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 flex items-center justify-center"
+                >
+                  <div
+                    className={`h-36 w-56 rounded-xl border-2 border-dashed transition-colors ${
+                      cardDetectedNotice ? 'border-emerald-400/80' : 'border-amber-400/50'
+                    }`}
+                  />
+                </div>
+              </div>
+            </section>
+          </div>
+
+          {/* Voice Guidance Caption + Clean Manual Card Trigger */}
+          <div className="flex flex-col items-center gap-2.5">
+            <div className="inline-flex items-center gap-2.5 rounded-full border border-slate-800 bg-slate-900/85 px-5 py-2 text-sm font-semibold text-amber-200">
+              <Volume2 className="h-4 w-4 text-amber-400" aria-hidden="true" />
+              <span>{activeVoiceCaption}</span>
+            </div>
+
+            {(madrakReady || config.executionMode === 'live') && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (!markTouchAccepted()) return;
+                  setManualCardConfirmCount((c) => c + 1);
+                }}
+                className="rounded-xl border border-slate-700 bg-slate-900/80 px-4 py-2 text-xs font-bold text-slate-200 transition-colors hover:border-amber-400/60 hover:text-amber-200"
+              >
+                کارت ملی را در محفظه قرار دادم
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -2142,7 +2897,7 @@ export function AutoKioskScreen({
                     }}
                     className="h-3.5 w-3.5 accent-amber-500"
                   />
-                  <span>دریافت دوره‌ای از سرور (GET /api/Kiosk/TrafficMode)</span>
+                  <span>همگام‌سازی آنی با سرور (SignalR /message + استعلام پشتیبان)</span>
                 </label>
               </div>
 
@@ -2195,10 +2950,59 @@ export function AutoKioskScreen({
                   #kiosk-branch
                 </span>
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setOperatorMenuOpen(false);
+                  setCameraModalOpen(true);
+                }}
+                className="flex w-full items-center justify-between rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-3 text-right text-amber-200 transition-colors hover:border-amber-400 hover:bg-amber-500/20"
+              >
+                <div className="flex items-center gap-2.5">
+                  <Camera className="h-4 w-4 text-amber-400" aria-hidden="true" />
+                  <span className="text-sm font-bold">
+                    نمایش زنده و تنظیم چرخش دوربین فیس و مدارک
+                  </span>
+                </div>
+                <span className="text-xs font-bold tabular-nums">
+                  {toPersianNumbers(normFaceDeg)}° / {toPersianNumbers(normalizedCardDeg)}°
+                </span>
+              </button>
             </div>
           </div>
         </div>
       )}
+
+      {/* =====================================================================
+          LIVE DUAL-CAMERA CALIBRATION & ROTATION OVERLAY (FACE + DOCUMENTS)
+          ===================================================================== */}
+      <CameraCalibrationModal
+        open={cameraModalOpen}
+        executionMode={config.executionMode}
+        faceStream={activeFaceStream}
+        madrakStream={activeMadrakStream}
+        faceLabel={faceCamLabel}
+        madrakLabel={madrakCamLabel}
+        faceRotation={normFaceDeg}
+        madrakRotation={normalizedCardDeg}
+        camerasSwapped={Boolean(config.swapDualCameras)}
+        onChangeFaceRotation={(deg) => {
+          onUpdateConfig?.({ faceCameraRotation: deg });
+          onLog('INFO', `زاویه دوربین چهره (فیس) تغییر یافت: ${deg}°`);
+        }}
+        onChangeMadrakRotation={(deg) => {
+          onUpdateConfig?.({ madrakCameraRotationCart: deg });
+          onLog('INFO', `زاویه دوربین مدارک تغییر یافت: ${deg}°`);
+        }}
+        onSwapCameras={() => {
+          const next = !config.swapDualCameras;
+          onUpdateConfig?.({ swapDualCameras: next });
+          onLog('INFO', `ترتیب دوربین چهره و مدارک جابجا شد (${next ? 'معکوس' : 'استاندارد'}).`);
+        }}
+        onRefreshCameras={() => setCameraRefreshNonce((n) => n + 1)}
+        onClose={() => setCameraModalOpen(false)}
+      />
     </div>
   );
 }
