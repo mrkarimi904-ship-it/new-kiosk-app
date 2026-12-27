@@ -142,7 +142,7 @@ export function CameraCalibrationModal({
 
             <div className="relative flex h-64 w-full items-center justify-center overflow-hidden rounded-2xl border border-slate-800 bg-black">
               {faceStream ? (
-                <div className="flex h-full w-full -scale-x-100 items-center justify-center">
+                <div className="kiosk-cam-mirror flex h-full w-full items-center justify-center">
                   <video
                     ref={faceVideoRef}
                     autoPlay
@@ -152,7 +152,7 @@ export function CameraCalibrationModal({
                   />
                 </div>
               ) : executionMode === 'simulation' ? (
-                <div className="flex h-full w-full -scale-x-100 items-center justify-center">
+                <div className="kiosk-cam-mirror flex h-full w-full items-center justify-center">
                   <img
                     src={VISITOR_SAMPLE_URL}
                     alt="نمونه دوربین چهره"

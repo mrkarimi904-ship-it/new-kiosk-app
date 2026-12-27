@@ -4,7 +4,7 @@
   "gateNumber": "1",
   "branchName": "دادسرای انقلاب اسلامی تهران",
   "printerName": "POS80",
-  "trafficMode": "normal",
+  "trafficMode": "normal_no_compare",
   "syncTrafficModeFromServer": true,
   "entryMode": "express",
   "executionMode": "live",

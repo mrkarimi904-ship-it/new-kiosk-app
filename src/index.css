@@ -7,7 +7,10 @@
 
 @layer base {
   html,
-  body {
+  body,
+  #root {
+    height: 100%;
+    min-height: 100vh;
     font-family: var(--font-sans);
     color-scheme: dark;
     overscroll-behavior: none;
@@ -82,6 +85,161 @@
   .animate-card-insert {
     animation: none;
   }
+}
+
+/* Blurred & dimmed surround outside the visitor face oval so the target area pops clearly */
+.face-spotlight-blur {
+  background: rgba(4, 8, 20, 0.66);
+  backdrop-filter: blur(15px) brightness(0.74);
+  -webkit-backdrop-filter: blur(15px) brightness(0.74);
+  -webkit-mask-image: radial-gradient(
+    ellipse 120px 153px at 50% 50%,
+    transparent 0%,
+    transparent 93.5%,
+    rgba(0, 0, 0, 0.55) 98%,
+    #000 100%
+  );
+  mask-image: radial-gradient(
+    ellipse 120px 153px at 50% 50%,
+    transparent 0%,
+    transparent 93.5%,
+    rgba(0, 0, 0, 0.55) 98%,
+    #000 100%
+  );
+}
+
+@media (min-width: 640px) {
+  .face-spotlight-blur {
+    -webkit-mask-image: radial-gradient(
+      ellipse 150px 192px at 50% 50%,
+      transparent 0%,
+      transparent 94%,
+      rgba(0, 0, 0, 0.55) 98.5%,
+      #000 100%
+    );
+    mask-image: radial-gradient(
+      ellipse 150px 192px at 50% 50%,
+      transparent 0%,
+      transparent 94%,
+      rgba(0, 0, 0, 0.55) 98.5%,
+      #000 100%
+    );
+  }
+}
+
+@supports not (height: 100dvh) {
+  .h-dvh {
+    height: 100vh !important;
+  }
+  .min-h-dvh {
+    min-height: 100vh !important;
+  }
+  .max-h-\[94dvh\] {
+    max-height: 94vh !important;
+  }
+  .w-\[100dvh\] {
+    width: 100vh !important;
+  }
+}
+
+@supports not (mask-image: radial-gradient(#000, transparent)) {
+  @supports not (-webkit-mask-image: radial-gradient(#000, transparent)) {
+    .face-spotlight-blur {
+      background: transparent;
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
+  }
+}
+
+/* Cross-browser camera rotation & mirror (compatible with Windows 7/8.1/10 Edge 80+ and modern Chrome) */
+.kiosk-cam-mirror {
+  -webkit-transform: scaleX(-1);
+  transform: scaleX(-1);
+}
+
+.kiosk-cam-cover-0 {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  -webkit-transform: none;
+  transform: none;
+}
+
+.kiosk-cam-cover-90 {
+  width: 100vh;
+  width: 100dvh;
+  height: 100vw;
+  max-width: none;
+  max-height: none;
+  flex-shrink: 0;
+  object-fit: cover;
+  -webkit-transform-origin: center center;
+  transform-origin: center center;
+  -webkit-transform: rotate(90deg);
+  transform: rotate(90deg);
+}
+
+.kiosk-cam-cover-180 {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  -webkit-transform-origin: center center;
+  transform-origin: center center;
+  -webkit-transform: rotate(180deg);
+  transform: rotate(180deg);
+}
+
+.kiosk-cam-cover-270 {
+  width: 100vh;
+  width: 100dvh;
+  height: 100vw;
+  max-width: none;
+  max-height: none;
+  flex-shrink: 0;
+  object-fit: cover;
+  -webkit-transform-origin: center center;
+  transform-origin: center center;
+  -webkit-transform: rotate(270deg);
+  transform: rotate(270deg);
+}
+
+.kiosk-cam-contain-0 {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  -webkit-transform: none;
+  transform: none;
+}
+
+.kiosk-cam-contain-90 {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  -webkit-transform-origin: center center;
+  transform-origin: center center;
+  -webkit-transform: rotate(90deg) scale(0.75);
+  transform: rotate(90deg) scale(0.75);
+}
+
+.kiosk-cam-contain-180 {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  -webkit-transform-origin: center center;
+  transform-origin: center center;
+  -webkit-transform: rotate(180deg);
+  transform: rotate(180deg);
+}
+
+.kiosk-cam-contain-270 {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  -webkit-transform-origin: center center;
+  transform-origin: center center;
+  -webkit-transform: rotate(270deg) scale(0.75);
+  transform: rotate(270deg) scale(0.75);
 }
 
 /* Custom sleek dark scrollbar */

@@ -1,7 +1,10 @@
-import { Component, useCallback, useEffect, useMemo, useState } from 'react';
+import { Component, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ErrorInfo, ReactNode } from 'react';
 import { AutoKioskScreen } from './components/AutoKioskScreen';
+import { CameraSettingsPage } from './components/CameraSettingsPage';
 import {
+  buildCameraConfigFingerprint,
+  buildCameraEnvUpdates,
   DEFAULT_CONFIG,
   mergeWindowsRuntimeOverrides,
   parseKioskLaunchOptions,
@@ -15,19 +18,36 @@ import type {
   GateConfig,
   SignalConnectionState,
 } from './core/types';
-import { ensureSpoolerRunning, probeEndpoint } from './services/gateApi';
+import {
+  ensureSpoolerRunning,
+  pingBackendDevice,
+  probeEndpoint,
+  saveKioskEnvConfig,
+} from './services/gateApi';
 import {
   isCurrentlyFullscreen,
   setupKioskDisplayRuntime,
   toggleKioskFullscreen,
 } from './utils/kioskDisplay';
 
-const CONFIG_STORAGE_KEY = 'dadban_gate_config_v1';
+const CONFIG_STORAGE_KEY = 'dadban_gate_config_v3';
+const LEGACY_CONFIG_STORAGE_KEYS = ['dadban_gate_config_v1', 'dadban_gate_config_v2'];
 const CAMERA_CALIBRATION_STORAGE_KEY = 'dadban_camera_calibration_v1';
+const ENV_CAMERA_FINGERPRINT_KEY = 'dadban_env_camera_fingerprint_v1';
 
 interface CameraCalibrationOverrides {
+  faceCameraIndex?: number;
+  madrakCameraIndex?: number;
+  faceCameraDeviceId?: string;
+  madrakCameraDeviceId?: string;
+  faceCameraLabel?: string;
+  madrakCameraLabel?: string;
   faceCameraRotation?: number;
   madrakCameraRotationCart?: number;
+  madrakCameraRotationDocs?: number;
+  faceCameraMirror?: boolean;
+  madrakCameraMirror?: boolean;
+  faceCenterThreshold?: number;
   swapDualCameras?: boolean;
 }
 
@@ -53,8 +73,56 @@ function saveCameraCalibrationOverrides(partial: CameraCalibrationOverrides) {
   }
 }
 
+function replaceCameraCalibrationOverrides(next: CameraCalibrationOverrides) {
+  try {
+    window.localStorage.setItem(CAMERA_CALIBRATION_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function loadEnvCameraFingerprint(): string {
+  try {
+    return window.localStorage.getItem(ENV_CAMERA_FINGERPRINT_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function saveEnvCameraFingerprint(fp: string) {
+  try {
+    window.localStorage.setItem(ENV_CAMERA_FINGERPRINT_KEY, fp);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function extractCameraCalibrationFromConfig(cfg: Partial<GateConfig>): CameraCalibrationOverrides {
+  const out: CameraCalibrationOverrides = {};
+  if (cfg.faceCameraIndex !== undefined) out.faceCameraIndex = cfg.faceCameraIndex;
+  if (cfg.madrakCameraIndex !== undefined) out.madrakCameraIndex = cfg.madrakCameraIndex;
+  if (cfg.faceCameraDeviceId !== undefined) out.faceCameraDeviceId = cfg.faceCameraDeviceId;
+  if (cfg.madrakCameraDeviceId !== undefined) out.madrakCameraDeviceId = cfg.madrakCameraDeviceId;
+  if (cfg.faceCameraLabel !== undefined) out.faceCameraLabel = cfg.faceCameraLabel;
+  if (cfg.madrakCameraLabel !== undefined) out.madrakCameraLabel = cfg.madrakCameraLabel;
+  if (cfg.faceCameraRotation !== undefined) out.faceCameraRotation = cfg.faceCameraRotation;
+  if (cfg.madrakCameraRotationCart !== undefined) out.madrakCameraRotationCart = cfg.madrakCameraRotationCart;
+  if (cfg.madrakCameraRotationDocs !== undefined) out.madrakCameraRotationDocs = cfg.madrakCameraRotationDocs;
+  if (cfg.faceCameraMirror !== undefined) out.faceCameraMirror = cfg.faceCameraMirror;
+  if (cfg.madrakCameraMirror !== undefined) out.madrakCameraMirror = cfg.madrakCameraMirror;
+  if (cfg.faceCenterThreshold !== undefined) out.faceCenterThreshold = cfg.faceCenterThreshold;
+  if (cfg.swapDualCameras !== undefined) out.swapDualCameras = cfg.swapDualCameras;
+  return out;
+}
+
 function loadSavedConfig(): GateConfig {
   try {
+    // Drop stale v1/v2 browser cache so default trafficMode=normal_no_match applies cleanly
+    for (const oldKey of LEGACY_CONFIG_STORAGE_KEYS) {
+      if (window.localStorage.getItem(oldKey)) {
+        window.localStorage.removeItem(oldKey);
+      }
+    }
     const raw = window.localStorage.getItem(CONFIG_STORAGE_KEY);
     if (!raw) return DEFAULT_CONFIG;
     const parsed = JSON.parse(raw) as Partial<GateConfig>;
@@ -150,6 +218,10 @@ export default function App() {
   const [activeView, setActiveView] = useState<ActiveView>(() =>
     launchOpts.entryMode ?? parseViewFromHash(window.location.hash)
   );
+  const [lastKioskView, setLastKioskView] = useState<'kiosk_express' | 'kiosk_branch'>(() => {
+    const initial = launchOpts.entryMode ?? parseViewFromHash(window.location.hash);
+    return initial === 'kiosk_branch' ? 'kiosk_branch' : 'kiosk_express';
+  });
   const [config, setConfig] = useState<GateConfig>(() => {
     const viteEnvGate = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_GATE_NUMBER?.trim();
     const envBase = viteEnvGate ? { ...loadSavedConfig(), gateNumber: viteEnvGate } : loadSavedConfig();
@@ -162,6 +234,9 @@ export default function App() {
   const [isFullscreen, setIsFullscreen] = useState<boolean>(() => isCurrentlyFullscreen());
 
   const navigateTo = useCallback((view: ActiveView) => {
+    if (view === 'kiosk_express' || view === 'kiosk_branch') {
+      setLastKioskView(view);
+    }
     setActiveView(view);
     const nextHash = viewToHash(view);
     if (window.location.hash !== nextHash) {
@@ -186,8 +261,9 @@ export default function App() {
     });
   }, [launchOpts.kioskMode, launchOpts.fullscreenRequested]);
 
-  // Apply optional Windows Service runtime config (windows/kiosk-service.config.json)
-  // while preserving technician's runtime camera calibration overrides saved on this terminal.
+  // Apply Windows Service / .env runtime config:
+  // If .env camera settings changed externally since last run, .env takes precedence and syncs localStorage;
+  // otherwise keep technician's local UI camera calibration overrides.
   useEffect(() => {
     let active = true;
     fetch('/api/system/runtime-config')
@@ -195,10 +271,24 @@ export default function App() {
       .then((payload: { configured?: boolean; config?: RuntimeServiceOverrides | null } | null) => {
         if (!active || !payload?.configured || !payload.config) return;
         const serviceCfg = payload.config;
-        setConfig((prev) => ({
-          ...mergeWindowsRuntimeOverrides(prev, serviceCfg, launchOpts),
-          ...loadCameraCalibrationOverrides(),
-        }));
+        const serverCamFp = buildCameraConfigFingerprint(serviceCfg);
+        const lastSeenFp = loadEnvCameraFingerprint();
+        const envCameraChangedExternally = Boolean(serverCamFp) && serverCamFp !== lastSeenFp;
+
+        if (envCameraChangedExternally) {
+          saveEnvCameraFingerprint(serverCamFp);
+          setConfig((prev) => {
+            const merged = mergeWindowsRuntimeOverrides(prev, serviceCfg, launchOpts);
+            replaceCameraCalibrationOverrides(extractCameraCalibrationFromConfig(merged));
+            return merged;
+          });
+        } else {
+          setConfig((prev) => ({
+            ...mergeWindowsRuntimeOverrides(prev, serviceCfg, launchOpts),
+            ...loadCameraCalibrationOverrides(),
+          }));
+        }
+
         if (!launchOpts.entryMode && !window.location.hash && serviceCfg.entryMode) {
           setActiveView(serviceCfg.entryMode === 'branch' ? 'kiosk_branch' : 'kiosk_express');
         }
@@ -242,15 +332,21 @@ export default function App() {
       url: config.signalServer,
       method: 'GET',
       simulationMode: false,
-    }).then((res) => {
+    }).then(async (res) => {
       if (cancelled) return;
-      setSignalState(res.ok ? 'connected' : 'disconnected');
+      if (res.ok) {
+        setSignalState('connected');
+        return;
+      }
+      const ping = await pingBackendDevice(config);
+      if (cancelled) return;
+      setSignalState(ping.ok ? 'connected' : 'disconnected');
     });
 
     return () => {
       cancelled = true;
     };
-  }, [config.executionMode, config.signalServer]);
+  }, [config.executionMode, config.signalServer, config.kioskApiBase]);
 
   // Mirrors Program.cs startup SpoolerManager.EnsureSpoolerRunning() + periodic watch
   useEffect(() => {
@@ -267,21 +363,41 @@ export default function App() {
     };
   }, [config]);
 
+  const cameraEnvSaveTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (cameraEnvSaveTimerRef.current !== null) {
+        window.clearTimeout(cameraEnvSaveTimerRef.current);
+        cameraEnvSaveTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const handleUpdateConfig = useCallback((partial: Partial<GateConfig>) => {
-    const camOverrides: CameraCalibrationOverrides = {};
-    if (partial.faceCameraRotation !== undefined) {
-      camOverrides.faceCameraRotation = partial.faceCameraRotation;
-    }
-    if (partial.madrakCameraRotationCart !== undefined) {
-      camOverrides.madrakCameraRotationCart = partial.madrakCameraRotationCart;
-    }
-    if (partial.swapDualCameras !== undefined) {
-      camOverrides.swapDualCameras = partial.swapDualCameras;
-    }
-    if (Object.keys(camOverrides).length > 0) {
+    const camOverrides = extractCameraCalibrationFromConfig(partial);
+    const hasCameraChange = Object.keys(camOverrides).length > 0;
+    if (hasCameraChange) {
       saveCameraCalibrationOverrides(camOverrides);
     }
-    setConfig((prev) => ({ ...prev, ...partial }));
+    setConfig((prev) => {
+      const next = { ...prev, ...partial };
+      if (hasCameraChange) {
+        if (cameraEnvSaveTimerRef.current !== null) {
+          window.clearTimeout(cameraEnvSaveTimerRef.current);
+        }
+        cameraEnvSaveTimerRef.current = window.setTimeout(() => {
+          cameraEnvSaveTimerRef.current = null;
+          const envUpdates = buildCameraEnvUpdates(next);
+          void saveKioskEnvConfig(envUpdates).then((res) => {
+            if (res.ok && res.runtimeConfig) {
+              saveEnvCameraFingerprint(buildCameraConfigFingerprint(res.runtimeConfig));
+            }
+          });
+        }, 350);
+      }
+      return next;
+    });
   }, []);
 
   const handleToggleFullscreen = useCallback(() => {
@@ -290,19 +406,27 @@ export default function App() {
 
   return (
     <KioskErrorBoundary>
-      <AutoKioskScreen
-        key={activeView}
-        variant={activeView === 'kiosk_branch' ? 'branch' : 'express'}
-        config={config}
-        signalState={signalState}
-        onSignalStateChange={setSignalState}
-        isFullscreen={isFullscreen}
-        onToggleFullscreen={handleToggleFullscreen}
-        onUpdateConfig={handleUpdateConfig}
-        onNavigate={navigateTo}
-        onLog={addLog}
-        onTrace={addTrace}
-      />
+      {activeView === 'kiosk_cameras' ? (
+        <CameraSettingsPage
+          config={config}
+          onUpdateConfig={handleUpdateConfig}
+          onBack={() => navigateTo(lastKioskView)}
+        />
+      ) : (
+        <AutoKioskScreen
+          key={activeView}
+          variant={activeView === 'kiosk_branch' ? 'branch' : 'express'}
+          config={config}
+          signalState={signalState}
+          onSignalStateChange={setSignalState}
+          isFullscreen={isFullscreen}
+          onToggleFullscreen={handleToggleFullscreen}
+          onUpdateConfig={handleUpdateConfig}
+          onNavigate={navigateTo}
+          onLog={addLog}
+          onTrace={addTrace}
+        />
+      )}
     </KioskErrorBoundary>
   );
 }

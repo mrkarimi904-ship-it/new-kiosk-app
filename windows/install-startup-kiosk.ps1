@@ -4,7 +4,8 @@
 #>
 param(
     [switch]$AllUsers,
-    [switch]$UseWatchdog
+    [switch]$UseWatchdog,
+    [int]$DailyRestartHour = -1
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,13 +24,15 @@ $StartupFolder = if ($AllUsers) {
 
 New-Item -ItemType Directory -Force -Path $StartupFolder | Out-Null
 
-$WatchdogFlag = if ($UseWatchdog) { " -Watchdog" } else { "" }
+$ExtraFlags = ""
+if ($UseWatchdog) { $ExtraFlags += " -Watchdog" }
+if (($DailyRestartHour -ge 0) -and ($DailyRestartHour -le 23)) { $ExtraFlags += " -DailyRestartHour $DailyRestartHour" }
 $VbsPath = Join-Path $StartupFolder "DadbanGateKioskStartup.vbs"
 
 # VBScript launches PowerShell silently (-WindowStyle Hidden) so no terminal flashes on boot
 $VbsContent = @"
 Set shell = CreateObject("WScript.Shell")
-cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$StartScript""$WatchdogFlag"
+cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$StartScript""$ExtraFlags"
 shell.Run cmd, 0, False
 "@
 
@@ -38,7 +41,7 @@ Write-Host "Startup fullscreen launcher installed: $VbsPath" -ForegroundColor Gr
 
 # Also register Task Scheduler AtLogOn entry for higher reliability when shell takes focus
 $TaskName = "DadbanGateKioskFullscreen"
-$PsArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$StartScript`"$WatchdogFlag"
+$PsArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$StartScript`"$ExtraFlags"
 try {
     $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $PsArgs
     $Trigger = New-ScheduledTaskTrigger -AtLogOn

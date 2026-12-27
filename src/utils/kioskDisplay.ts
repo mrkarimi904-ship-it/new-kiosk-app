@@ -5,29 +5,73 @@
  * - Suppresses touchscreen context menus and accidental reload/close shortcuts when in kiosk mode
  */
 
+type LegacyFullscreenDocument = Document & {
+  webkitFullscreenEnabled?: boolean;
+  msFullscreenEnabled?: boolean;
+  webkitFullscreenElement?: Element | null;
+  msFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+  msExitFullscreen?: () => Promise<void> | void;
+};
+
+type LegacyFullscreenElement = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+  msRequestFullscreen?: () => Promise<void> | void;
+};
+
+function getFullscreenElement(): Element | null {
+  if (typeof document === 'undefined') return null;
+  const doc = document as LegacyFullscreenDocument;
+  return doc.fullscreenElement ?? doc.webkitFullscreenElement ?? doc.msFullscreenElement ?? null;
+}
+
 export function isFullscreenSupported(): boolean {
   if (typeof document === 'undefined') return false;
+  const doc = document as LegacyFullscreenDocument;
+  const el = document.documentElement as LegacyFullscreenElement | null;
   return Boolean(
-    document.fullscreenEnabled &&
-      typeof document.documentElement?.requestFullscreen === 'function'
+    (doc.fullscreenEnabled || doc.webkitFullscreenEnabled || doc.msFullscreenEnabled) &&
+      (typeof el?.requestFullscreen === 'function' ||
+        typeof el?.webkitRequestFullscreen === 'function' ||
+        typeof el?.msRequestFullscreen === 'function')
   );
 }
 
 export function isCurrentlyFullscreen(): boolean {
   if (typeof document === 'undefined') return false;
-  if (document.fullscreenElement) return true;
+  if (getFullscreenElement()) return true;
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    return window.matchMedia('(display-mode: fullscreen)').matches;
+    try {
+      return window.matchMedia('(display-mode: fullscreen)').matches;
+    } catch {
+      return false;
+    }
   }
   return false;
 }
 
 export async function enterKioskFullscreen(): Promise<boolean> {
   if (!isFullscreenSupported()) return false;
-  if (document.fullscreenElement) return true;
+  if (getFullscreenElement()) return true;
+  const el = document.documentElement as LegacyFullscreenElement;
   try {
-    await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
-    return true;
+    if (typeof el.requestFullscreen === 'function') {
+      try {
+        await el.requestFullscreen({ navigationUI: 'hide' });
+      } catch {
+        await el.requestFullscreen();
+      }
+      return true;
+    }
+    if (typeof el.webkitRequestFullscreen === 'function') {
+      await el.webkitRequestFullscreen();
+      return true;
+    }
+    if (typeof el.msRequestFullscreen === 'function') {
+      await el.msRequestFullscreen();
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -35,16 +79,23 @@ export async function enterKioskFullscreen(): Promise<boolean> {
 
 export async function exitKioskFullscreen(): Promise<void> {
   if (typeof document === 'undefined') return;
-  if (!document.fullscreenElement) return;
+  if (!getFullscreenElement()) return;
+  const doc = document as LegacyFullscreenDocument;
   try {
-    await document.exitFullscreen();
+    if (typeof doc.exitFullscreen === 'function') {
+      await doc.exitFullscreen();
+    } else if (typeof doc.webkitExitFullscreen === 'function') {
+      await doc.webkitExitFullscreen();
+    } else if (typeof doc.msExitFullscreen === 'function') {
+      await doc.msExitFullscreen();
+    }
   } catch {
     // Ignore errors when exiting outside active document
   }
 }
 
 export async function toggleKioskFullscreen(): Promise<boolean> {
-  if (document.fullscreenElement) {
+  if (getFullscreenElement()) {
     await exitKioskFullscreen();
     return false;
   }

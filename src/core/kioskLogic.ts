@@ -5,6 +5,9 @@ import type {
   GateConfig,
   KioskBranch,
   KioskCompanion,
+  KioskHelpRequestPayload,
+  KioskHelpRequestReason,
+  KioskHelpRequestResponse,
   KioskTrafficEntryPayload,
   KioskTrafficEntryResponse,
   KioskTrafficMode,
@@ -24,6 +27,12 @@ export const DEFAULT_CONFIG: GateConfig = {
   faceCenterThreshold: 50,
   faceCameraIndex: 0,
   madrakCameraIndex: 1,
+  faceCameraDeviceId: '',
+  madrakCameraDeviceId: '',
+  faceCameraLabel: '',
+  madrakCameraLabel: '',
+  faceCameraMirror: true,
+  madrakCameraMirror: false,
   openGateLocal: false,
   gateRelayAddress: 'http://172.16.2.15/?Command(DriveRelay1,5000)',
   branchName: 'دادسرای انقلاب اسلامی تهران',
@@ -33,8 +42,9 @@ export const DEFAULT_CONFIG: GateConfig = {
   printerName: 'POS80',
   executionMode: 'simulation',
   simulationOutcome: 'approved',
-  trafficMode: 'normal',
+  trafficMode: 'normal_no_match',
   syncTrafficModeFromServer: true,
+  swapDualCameras: false,
 };
 
 export const SAMPLE_KIOSK_BRANCHES: KioskBranch[] = [
@@ -261,8 +271,17 @@ export function normalizeApiBase(config: Pick<GateConfig, 'kioskApiBase' | 'sign
  * New /api/Kiosk/* Endpoint Builders (AllowAnonymous)
  * ============================================================================ */
 
-export function buildKioskConfigUrl(config: Pick<GateConfig, 'kioskApiBase' | 'signalServer'>): string {
-  return `${normalizeApiBase(config)}/api/Kiosk/Config`;
+export function buildKioskConfigUrl(
+  config: Pick<GateConfig, 'kioskApiBase' | 'signalServer'> & { gateNumber?: string }
+): string {
+  const base = normalizeApiBase(config);
+  const rawGate = (config.gateNumber || '').trim();
+  if (!rawGate) {
+    return `${base}/api/Kiosk/Config`;
+  }
+  const gn = encodeURIComponent(rawGate);
+  const devId = encodeURIComponent(`kiosk-${rawGate}`);
+  return `${base}/api/Kiosk/Config?gateNumber=${gn}&gn=${gn}&deviceId=${devId}&kioskId=${devId}`;
 }
 
 export function buildKioskBranchesUrl(config: Pick<GateConfig, 'kioskApiBase' | 'signalServer'>): string {
@@ -273,12 +292,26 @@ export function buildKioskLivenessUrl(config: Pick<GateConfig, 'kioskApiBase' | 
   return `${normalizeApiBase(config)}/api/Kiosk/Liveness`;
 }
 
+export function buildLegacyLivenessUrls(
+  config: Pick<GateConfig, 'kioskApiBase' | 'signalServer'>
+): string[] {
+  const base = normalizeApiBase(config);
+  return [`${base}/api/Microservices/liveness`, `${base}/liveness`, `${base}/liveness/`];
+}
+
 export function buildKioskCompareUrl(
   config: Pick<GateConfig, 'kioskApiBase' | 'signalServer' | 'gateNumber'>,
   autoOpenGate = true
 ): string {
   const gn = encodeURIComponent(config.gateNumber.trim());
   return `${normalizeApiBase(config)}/api/Kiosk/Compare?autoOpenGate=${autoOpenGate ? 'true' : 'false'}&gn=${gn}`;
+}
+
+export function buildLegacyCompareUrls(
+  config: Pick<GateConfig, 'kioskApiBase' | 'signalServer'>
+): string[] {
+  const base = normalizeApiBase(config);
+  return [`${base}/api/Microservices/compare`, `${base}/upload`, `${base}/upload/`];
 }
 
 export function buildKioskVerifyUrl(
@@ -292,6 +325,12 @@ export function buildKioskVerifyUrl(
 
 export function buildKioskPreRegisterUrl(config: Pick<GateConfig, 'kioskApiBase' | 'signalServer'>): string {
   return `${normalizeApiBase(config)}/api/Kiosk/PreRegister`;
+}
+
+export function buildKioskPreSelectVisitUrl(
+  config: Pick<GateConfig, 'kioskApiBase' | 'signalServer'>
+): string {
+  return `${normalizeApiBase(config)}/api/Kiosk/PreSelectVisit`;
 }
 
 export function buildKioskQueueUrl(
@@ -309,6 +348,18 @@ export function buildKioskOpenGateUrl(
   )}`;
 }
 
+export function buildDevicePingUrl(
+  config: Pick<GateConfig, 'kioskApiBase' | 'signalServer'>
+): string {
+  return `${normalizeApiBase(config)}/Device/Ping`;
+}
+
+export function buildUiDataBranchNameUrl(
+  config: Pick<GateConfig, 'kioskApiBase' | 'signalServer'>
+): string {
+  return `${normalizeApiBase(config)}/UiData/BranchName`;
+}
+
 export function buildKioskHealthUrl(config: Pick<GateConfig, 'kioskApiBase' | 'signalServer'>): string {
   return `${normalizeApiBase(config)}/api/Kiosk/Health`;
 }
@@ -316,8 +367,10 @@ export function buildKioskHealthUrl(config: Pick<GateConfig, 'kioskApiBase' | 's
 export function buildKioskTrafficModeUrl(
   config: Pick<GateConfig, 'kioskApiBase' | 'signalServer' | 'gateNumber'>
 ): string {
-  const gn = encodeURIComponent(config.gateNumber.trim() || '1');
-  return `${normalizeApiBase(config)}/api/Kiosk/TrafficMode?gateNumber=${gn}`;
+  const rawGate = config.gateNumber.trim() || '1';
+  const gn = encodeURIComponent(rawGate);
+  const devId = encodeURIComponent(`kiosk-${rawGate}`);
+  return `${normalizeApiBase(config)}/api/Kiosk/TrafficMode?gateNumber=${gn}&gn=${gn}&deviceId=${devId}`;
 }
 
 export function buildKioskTrafficEntryUrl(
@@ -345,6 +398,105 @@ export function buildKioskFastEntryUrl(
 ): string {
   const gn = encodeURIComponent(config.gateNumber.trim() || '1');
   return `${normalizeApiBase(config)}/api/Kiosk/FastEntry?gn=${gn}`;
+}
+
+export function buildKioskNormalNoCompareUrl(
+  config: Pick<GateConfig, 'kioskApiBase' | 'signalServer' | 'gateNumber'>
+): string {
+  const gn = encodeURIComponent(config.gateNumber.trim() || '1');
+  return `${normalizeApiBase(config)}/api/Kiosk/NormalNoCompare?gn=${gn}`;
+}
+
+export function buildKioskHelpRequestUrl(
+  config: Pick<GateConfig, 'kioskApiBase' | 'signalServer' | 'gateNumber'>
+): string {
+  const gn = encodeURIComponent(config.gateNumber.trim() || '1');
+  return `${normalizeApiBase(config)}/api/Kiosk/HelpRequest?gateNumber=${gn}&gn=${gn}`;
+}
+
+export function buildKioskHelpRequestFallbackUrl(
+  config: Pick<GateConfig, 'kioskApiBase' | 'signalServer' | 'gateNumber'>
+): string {
+  const gn = encodeURIComponent(config.gateNumber.trim() || '1');
+  return `${normalizeApiBase(config)}/Kiosk/HelpRequest?gateNumber=${gn}&gn=${gn}`;
+}
+
+export function buildHelpRequestAnnouncementText(
+  gateNumber: string | number,
+  options: { persianDigits?: boolean } = {}
+): string {
+  const gateInt = Number.parseInt(String(gateNumber ?? '').trim(), 10);
+  const cleanGate = Number.isFinite(gateInt) && gateInt > 0 ? String(gateInt) : '1';
+  const renderedGate =
+    options.persianDigits === false ? cleanGate : toPersianNumbers(cleanGate);
+  return `کیوسک شماره ${renderedGate} نیاز به یاری دارد.`;
+}
+
+export function buildKioskHelpRequestPayload(params: {
+  gateNumber: string | number;
+  deviceId?: string;
+  branchName?: string;
+  reason: KioskHelpRequestReason;
+  stage: string;
+  consecutiveFailures: number;
+  requestedAt?: string;
+}): KioskHelpRequestPayload {
+  const gateInt = Number.parseInt(String(params.gateNumber ?? '').trim(), 10);
+  const gateNumber = Number.isFinite(gateInt) && gateInt > 0 ? gateInt : 1;
+  return {
+    gateNumber,
+    gn: gateNumber,
+    deviceId: (params.deviceId || `DADBAN-GATE-${gateNumber}`).trim(),
+    branchName: (params.branchName || '').trim(),
+    reason: params.reason,
+    stage: (params.stage || 'detecting_face').trim(),
+    consecutiveFailures: Math.max(0, Math.trunc(params.consecutiveFailures || 0)),
+    speakOnServerSpeaker: true,
+    announcementText: buildHelpRequestAnnouncementText(gateNumber, { persianDigits: true }),
+    announcementTextDigits: buildHelpRequestAnnouncementText(gateNumber, { persianDigits: false }),
+    requestedAt: params.requestedAt || new Date().toISOString(),
+  };
+}
+
+export function parseKioskHelpRequestResponse(raw: unknown): KioskHelpRequestResponse {
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, announced: false };
+  }
+  const obj = raw as Record<string, unknown>;
+  const nested =
+    (obj.data as Record<string, unknown> | undefined) ??
+    (obj.Data as Record<string, unknown> | undefined) ??
+    (obj.result as Record<string, unknown> | undefined) ??
+    (obj.Result as Record<string, unknown> | undefined);
+  const src = nested && typeof nested === 'object' ? { ...obj, ...nested } : obj;
+
+  const okRaw = src.ok ?? src.Ok ?? src.success ?? src.Success;
+  const ok = typeof okRaw === 'boolean' ? okRaw : true;
+  const announcedRaw =
+    src.announced ?? src.Announced ?? src.spoken ?? src.Spoken ?? src.played ?? src.Played;
+  const announced = typeof announcedRaw === 'boolean' ? announcedRaw : ok;
+  const announcementTextRaw =
+    src.announcementText ??
+    src.AnnouncementText ??
+    src.spokenText ??
+    src.SpokenText;
+  const requestIdRaw = src.requestId ?? src.RequestId ?? src.id ?? src.Id;
+  const messageRaw = src.message ?? src.Message;
+
+  return {
+    ok,
+    announced,
+    announcementText:
+      typeof announcementTextRaw === 'string' && announcementTextRaw.trim()
+        ? announcementTextRaw.trim()
+        : undefined,
+    requestId:
+      requestIdRaw !== undefined && requestIdRaw !== null && String(requestIdRaw).trim()
+        ? String(requestIdRaw).trim()
+        : undefined,
+    message:
+      typeof messageRaw === 'string' && messageRaw.trim() ? messageRaw.trim() : undefined,
+  };
 }
 
 export function buildSignalRHubUrl(
@@ -555,6 +707,7 @@ export function normalizeTrafficModeValue(
     if (!Number.isFinite(n)) return null;
     if (n === 1) return 'fast_1';
     if (n === 2) return 'fast_2';
+    if (n === 3) return 'normal_no_match';
     if (n === 0) return 'normal';
     return null;
   };
@@ -572,6 +725,31 @@ export function normalizeTrafficModeValue(
     const trimmed = asciiDigits.trim();
     const cleaned = trimmed.toLowerCase().replace(/[\s-]+/g, '_');
 
+    if (
+      cleaned === 'normal_no_match' ||
+      cleaned === 'normalnomatch' ||
+      cleaned === 'normal_without_match' ||
+      cleaned === 'normal_without_compare' ||
+      cleaned === 'normal_no_compare' ||
+      cleaned === 'normal_skip_compare' ||
+      cleaned === 'no_match' ||
+      cleaned === 'nomatch' ||
+      cleaned === 'no_compare' ||
+      cleaned === 'nocompare' ||
+      cleaned === 'skip_compare' ||
+      cleaned === 'skipcompare' ||
+      cleaned === 'mode_3' ||
+      cleaned === 'mode3' ||
+      cleaned === 'type_3' ||
+      cleaned === 'type3' ||
+      cleaned === '3' ||
+      trimmed.includes('بدون تطبیق') ||
+      trimmed.includes('بدون تطابق') ||
+      trimmed.includes('بدون_تطبیق') ||
+      trimmed.includes('بدون_تطابق')
+    ) {
+      return 'normal_no_match';
+    }
     if (
       cleaned === 'fast_1' ||
       cleaned === 'fast1' ||
@@ -645,7 +823,7 @@ export function normalizeTrafficModeValue(
     if (parsed) return parsed;
   }
 
-  return 'normal';
+  return 'normal_no_match';
 }
 
 export function getTrafficModeDefaults(
@@ -653,6 +831,18 @@ export function getTrafficModeDefaults(
   gateNumber: string | number = 1
 ): KioskTrafficModeConfig {
   const gn = Number.parseInt(String(gateNumber), 10) || 1;
+  if (mode === 'normal_no_match') {
+    return {
+      gateNumber: gn,
+      kioskTrafficMode: 'normal_no_match',
+      modeCode: 3,
+      requiresIdCard: true,
+      requiresFaceCapture: true,
+      requiresFaceCompare: false,
+      printsTurnTicket: true,
+      opensGateImmediately: true,
+    };
+  }
   if (mode === 'fast_1') {
     return {
       gateNumber: gn,
@@ -953,15 +1143,28 @@ export function normalizeTrafficModeResponse(
   const opensGate =
     source.opensGateImmediately ?? source.OpensGateImmediately ?? envelope.opensGateImmediately ?? envelope.OpensGateImmediately;
 
+  const effectiveMode: KioskTrafficMode =
+    mode === 'normal' && reqIdCard === true && reqFaceCap === true && reqFaceCmp === false
+      ? 'normal_no_match'
+      : mode;
+  const effectiveDefaults =
+    effectiveMode === mode
+      ? defaults
+      : getTrafficModeDefaults(effectiveMode, defaults.gateNumber);
+
   return {
-    gateNumber: defaults.gateNumber,
-    kioskTrafficMode: mode,
-    modeCode: typeof rawCode === 'number' ? rawCode : defaults.modeCode,
-    requiresIdCard: typeof reqIdCard === 'boolean' ? reqIdCard : defaults.requiresIdCard,
-    requiresFaceCapture: typeof reqFaceCap === 'boolean' ? reqFaceCap : defaults.requiresFaceCapture,
-    requiresFaceCompare: typeof reqFaceCmp === 'boolean' ? reqFaceCmp : defaults.requiresFaceCompare,
-    printsTurnTicket: typeof printsTicket === 'boolean' ? printsTicket : defaults.printsTurnTicket,
-    opensGateImmediately: typeof opensGate === 'boolean' ? opensGate : defaults.opensGateImmediately,
+    gateNumber: effectiveDefaults.gateNumber,
+    kioskTrafficMode: effectiveMode,
+    modeCode: typeof rawCode === 'number' ? rawCode : effectiveDefaults.modeCode,
+    requiresIdCard: typeof reqIdCard === 'boolean' ? reqIdCard : effectiveDefaults.requiresIdCard,
+    requiresFaceCapture:
+      typeof reqFaceCap === 'boolean' ? reqFaceCap : effectiveDefaults.requiresFaceCapture,
+    requiresFaceCompare:
+      typeof reqFaceCmp === 'boolean' ? reqFaceCmp : effectiveDefaults.requiresFaceCompare,
+    printsTurnTicket:
+      typeof printsTicket === 'boolean' ? printsTicket : effectiveDefaults.printsTurnTicket,
+    opensGateImmediately:
+      typeof opensGate === 'boolean' ? opensGate : effectiveDefaults.opensGateImmediately,
   };
 }
 
@@ -977,7 +1180,7 @@ export function resolveEffectiveTrafficMode(params: {
   serverResult?: { ok: boolean; data: KioskTrafficModeConfig } | null;
 }): KioskTrafficModeConfig {
   const localDefaults = getTrafficModeDefaults(
-    params.configuredMode || 'normal',
+    params.configuredMode || 'normal_no_match',
     params.gateNumber
   );
   if (params.executionMode === 'simulation' || params.syncFromServer === false) {
@@ -991,6 +1194,8 @@ export function resolveEffectiveTrafficMode(params: {
 
 export function getTrafficModeLabel(mode: KioskTrafficMode | string | undefined): string {
   switch (mode) {
+    case 'normal_no_match':
+      return 'تردد معمولی بدون تطبیق (چهره + کارت بدون تطبیق)';
     case 'fast_1':
       return 'تردد سریع ۱ (فقط عکس چهره)';
     case 'fast_2':
@@ -1003,7 +1208,7 @@ export function getTrafficModeLabel(mode: KioskTrafficMode | string | undefined)
 export function buildTrafficEntryPayload(input: {
   gateNumber: string | number;
   deviceId: string;
-  trafficMode: Exclude<KioskTrafficMode, 'normal'>;
+  trafficMode: 'fast_1' | 'fast_2';
   faceImageBase64?: string;
   faceFrameAddr?: string;
   livenessScore?: number;
@@ -1068,7 +1273,15 @@ export function parseTrafficEntryResponse(
     return Number.parseInt(ascii.replace(/[^\d]/g, ''), 10) || 0;
   };
 
-  const rawLegacyId = parseIntSafe(src.id ?? src.Id ?? src.ID ?? raw.id ?? raw.Id);
+  const queueRec =
+    unwrap(src.queueRecord) ??
+    unwrap(src.QueueRecord) ??
+    unwrap(raw.queueRecord) ??
+    unwrap(raw.QueueRecord);
+
+  const rawLegacyId = parseIntSafe(
+    src.id ?? src.Id ?? src.ID ?? raw.id ?? raw.Id ?? queueRec?.id ?? queueRec?.Id
+  );
   const rawTurnCandidate = parseIntSafe(
     src.turnNumber ??
       src.TurnNumber ??
@@ -1076,17 +1289,48 @@ export function parseTrafficEntryResponse(
       src.TicketNumber ??
       src.appointmentNumber ??
       src.AppointmentNumber ??
+      src.queueNumber ??
+      src.QueueNumber ??
       src.nobat ??
       src.Nobat ??
+      src.number ??
+      src.Number ??
+      src.ticket ??
+      src.Ticket ??
+      queueRec?.turnNumber ??
+      queueRec?.TurnNumber ??
+      queueRec?.ticketNumber ??
+      queueRec?.TicketNumber ??
+      queueRec?.queueNumber ??
+      queueRec?.QueueNumber ??
       raw.turnNumber ??
-      raw.TurnNumber
+      raw.TurnNumber ??
+      raw.ticketNumber ??
+      raw.TicketNumber
   );
   const rawEntryCandidate = parseIntSafe(
-    src.entryId ?? src.EntryId ?? raw.entryId ?? raw.EntryId
+    src.entryId ??
+      src.EntryId ??
+      queueRec?.entryId ??
+      queueRec?.EntryId ??
+      raw.entryId ??
+      raw.EntryId
+  );
+  const trackingTurnCandidate = parseIntSafe(
+    src.trackingCode ??
+      src.TrackingCode ??
+      queueRec?.trackingCode ??
+      queueRec?.TrackingCode ??
+      raw.trackingCode ??
+      raw.TrackingCode
   );
 
   const entryId = rawEntryCandidate || rawTurnCandidate || rawLegacyId;
-  const turnNumber = rawTurnCandidate || rawLegacyId || entryId;
+  const turnNumber = rawTurnCandidate || rawLegacyId || entryId || trackingTurnCandidate;
+
+  const rawGateOpened =
+    src.gateOpened ?? src.GateOpened ?? raw.gateOpened ?? raw.GateOpened;
+  const gateOpened = typeof rawGateOpened === 'boolean' ? rawGateOpened : undefined;
 
   const rawOk =
     src.ok ??
@@ -1098,25 +1342,43 @@ export function parseTrafficEntryResponse(
     raw.success ??
     raw.Success;
   const matchedFlag = src.matched ?? src.Matched;
+  const hasIssuedTurnOrGate = turnNumber > 0 || entryId > 0 || gateOpened === true;
+  // Fast1/Fast2/NormalNoCompare skip face comparison so servers may return { matched: false, turnNumber: 45 }
+  // without an explicit `ok` boolean. If a turn number / entryId / gateOpened was issued, treat it as approved.
   const ok =
     rawOk !== undefined
       ? Boolean(rawOk)
-      : matchedFlag !== undefined
-        ? Boolean(matchedFlag)
-        : true;
+      : hasIssuedTurnOrGate
+        ? true
+        : matchedFlag !== undefined
+          ? Boolean(matchedFlag)
+          : true;
 
-  const rawGateOpened =
-    src.gateOpened ?? src.GateOpened ?? raw.gateOpened ?? raw.GateOpened;
-  const gateOpened = typeof rawGateOpened === 'boolean' ? rawGateOpened : undefined;
+  const rawKioskShouldOpen =
+    src.kioskShouldOpenGate ??
+    src.KioskShouldOpenGate ??
+    raw.kioskShouldOpenGate ??
+    raw.KioskShouldOpenGate;
+  const rawGateOwner = String(
+    src.gateControlOwner ??
+      src.GateControlOwner ??
+      raw.gateControlOwner ??
+      raw.GateControlOwner ??
+      ''
+  )
+    .trim()
+    .toLowerCase();
 
   const rawShouldOpen =
     src.shouldOpenGate ?? src.ShouldOpenGate ?? raw.shouldOpenGate ?? raw.ShouldOpenGate;
   const shouldOpenGate =
-    typeof rawShouldOpen === 'boolean'
-      ? rawShouldOpen
-      : gateOpened !== undefined
-        ? !gateOpened
-        : true;
+    rawKioskShouldOpen === false || rawGateOwner === 'server'
+      ? false
+      : typeof rawShouldOpen === 'boolean'
+        ? rawShouldOpen
+        : gateOpened !== undefined
+          ? !gateOpened
+          : true;
 
   const msgCandidate =
     src.message ?? src.Message ?? raw.message ?? raw.Message ?? src.error ?? src.Error ?? raw.error ?? raw.Error;
@@ -1428,7 +1690,10 @@ export function decidePrintIsolation(params: {
  * 1) New POST /api/Kiosk/Verify JSON ({ ok, matched, turnNumber, entryId, queueRecordId, livenessLabel, livenessScore, compareScore, minCompareScore, gateOpened, message, queueRecord })
  * 2) Legacy POST /ImageUpload/upload JSON ({ message, id }) — including PascalCase, double-serialized JSON strings, wrapped { data / result } envelopes, BOM prefixes, and plain-text ticket responses.
  */
-export function parseVerificationResponse(rawText: string): VerificationResult {
+export function parseVerificationResponse(
+  rawText: string,
+  options: { allowNoCompareApproval?: boolean } = {}
+): VerificationResult {
   const cleaned = String(rawText ?? '').replace(/^\uFEFF/, '').trim();
   const lower = cleaned.toLowerCase();
 
@@ -1446,13 +1711,29 @@ export function parseVerificationResponse(rawText: string): VerificationResult {
       ? (candidate as Record<string, unknown>)
       : null;
 
+  const toAsciiDigits = (val: string): string =>
+    val
+      .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+      .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+
   const cleanTicketStr = (val: unknown): string =>
     val !== undefined && val !== null
-      ? String(val).replace(/\{/g, '').replace(/\}/g, '').trim()
+      ? toAsciiDigits(String(val)).replace(/\{/g, '').replace(/\}/g, '').trim()
       : '';
+
+  const pickValidTicket = (...vals: unknown[]): string => {
+    for (const v of vals) {
+      const s = cleanTicketStr(v);
+      if (s !== '' && s !== '0') return s;
+    }
+    return '';
+  };
 
   const hasNegation = (text: string): boolean =>
     /نشد|عدم|ناموفق|ندارد|خطا|نامعتبر|رد\s*شد|مغایرت/i.test(text);
+
+  const hasHardError = (text: string): boolean =>
+    /خطا|نامعتبر|رد\s*شد|ناموفق|منقضی|لغو|ممنوع|غیرمجاز/i.test(text);
 
   const hasPositiveApprovalWord = (text: string): boolean =>
     !hasNegation(text) &&
@@ -1658,7 +1939,6 @@ export function parseVerificationResponse(rawText: string): VerificationResult {
     rawOk !== undefined;
 
   if (isV2) {
-    const turnNumberRaw = cleanTicketStr(rawTurn ?? rawLegacyId ?? rawEntryId);
     const livenessLabelRaw = pickVal(
       envelope.livenessLabel,
       envelope.LivenessLabel,
@@ -1688,6 +1968,29 @@ export function parseVerificationResponse(rawText: string): VerificationResult {
       unwrapObj(topObj.queueRecord) ??
       unwrapObj(topObj.QueueRecord) ??
       undefined;
+    const turnNumberRaw = pickValidTicket(
+      rawTurn,
+      nestedQueue?.turnNumber,
+      nestedQueue?.TurnNumber,
+      nestedQueue?.ticketNumber,
+      nestedQueue?.TicketNumber,
+      envelope.queueNumber,
+      envelope.QueueNumber,
+      topObj.queueNumber,
+      topObj.QueueNumber,
+      envelope.number,
+      envelope.Number,
+      envelope.ticket,
+      envelope.Ticket,
+      rawLegacyId,
+      rawEntryId,
+      nestedQueue?.entryId,
+      nestedQueue?.EntryId,
+      envelope.trackingCode,
+      envelope.TrackingCode,
+      topObj.trackingCode,
+      topObj.TrackingCode
+    );
     const queueRecordIdRaw = pickVal(
       envelope.queueRecordId,
       envelope.QueueRecordId,
@@ -1727,6 +2030,32 @@ export function parseVerificationResponse(rawText: string): VerificationResult {
             : [],
         } as VerificationResult['queueRecord'])
       : undefined;
+    const rawRespTrafficMode = pickVal(
+      envelope.kioskTrafficMode,
+      envelope.KioskTrafficMode,
+      envelope.trafficMode,
+      envelope.TrafficMode,
+      topObj.kioskTrafficMode,
+      topObj.KioskTrafficMode,
+      topObj.trafficMode,
+      topObj.TrafficMode
+    );
+    const rawRespModeCode = pickVal(
+      envelope.modeCode,
+      envelope.ModeCode,
+      topObj.modeCode,
+      topObj.ModeCode
+    );
+    const hasRespMode = rawRespTrafficMode !== undefined || rawRespModeCode !== undefined;
+    const responseTrafficMode = hasRespMode
+      ? normalizeTrafficModeValue(rawRespTrafficMode, rawRespModeCode)
+      : undefined;
+    const isNoCompareResponse =
+      Boolean(options.allowNoCompareApproval) ||
+      responseTrafficMode === 'normal_no_match' ||
+      responseTrafficMode === 'fast_1' ||
+      responseTrafficMode === 'fast_2';
+
     const gateOpened = toOptionalBool(
       pickVal(
         envelope.gateOpened,
@@ -1736,27 +2065,53 @@ export function parseVerificationResponse(rawText: string): VerificationResult {
         topObj.GateOpened
       )
     );
+    const gateOwnerServer =
+      String(
+        pickVal(
+          envelope.gateControlOwner,
+          envelope.GateControlOwner,
+          topObj.gateControlOwner,
+          topObj.GateControlOwner
+        ) ?? ''
+      )
+        .trim()
+        .toLowerCase() === 'server';
+    const kioskShouldOpenFalse =
+      toOptionalBool(
+        pickVal(
+          envelope.kioskShouldOpenGate,
+          envelope.KioskShouldOpenGate,
+          topObj.kioskShouldOpenGate,
+          topObj.KioskShouldOpenGate
+        )
+      ) === false;
 
+    const hasValidTicket = turnNumberRaw !== '' && turnNumberRaw !== '0';
     const isApproved =
       rawMatched === true ||
+      (isNoCompareResponse &&
+        rawOk !== false &&
+        !hasHardError(combinedMsg) &&
+        (rawOk === true || hasValidTicket || gateOpened === true)) ||
       (rawMatched === undefined &&
         rawOk !== false &&
         (hasPositiveApprovalWord(combinedMsg) ||
-          (turnNumberRaw !== '' && turnNumberRaw !== '0' && !hasNegation(combinedMsg))));
+          (hasValidTicket && !hasNegation(combinedMsg))));
 
     if (isApproved) {
       return {
         kind: 'approved',
         rawMessage: combinedMsg || 'تائید شد',
         displayMessage: 'لطفا وارد شوید و منتظر اعلام نوبت بمانید',
-        ticketNumber: turnNumberRaw,
+        ticketNumber: turnNumberRaw || (entryId && entryId > 0 ? String(entryId) : ''),
         entryId,
         queueRecordId,
+        trafficMode: responseTrafficMode,
         livenessLabel,
         livenessScore,
         compareScore,
         minCompareScore,
-        gateOpened,
+        gateOpened: gateOpened ?? (gateOwnerServer || kioskShouldOpenFalse ? true : undefined),
         queueRecord: normalizedQueueRecord,
       };
     }
@@ -1831,6 +2186,168 @@ export function parseVerificationResponse(rawText: string): VerificationResult {
   };
 }
 
+const GATE_ENTRY_PATH_PATTERNS = [
+  /\/api\/kiosk\/verify$/i,
+  /\/api\/kiosk\/normalnocompare$/i,
+  /\/api\/kiosk\/fast1$/i,
+  /\/api\/kiosk\/fast2$/i,
+  /\/api\/kiosk\/fastentry$/i,
+  /\/api\/kiosk\/trafficentry$/i,
+  /\/imageupload\/upload$/i,
+];
+
+const FAST_OR_NOCOMPARE_PATH_PATTERNS = [
+  /\/api\/kiosk\/normalnocompare$/i,
+  /\/api\/kiosk\/fast1$/i,
+  /\/api\/kiosk\/fast2$/i,
+  /\/api\/kiosk\/fastentry$/i,
+  /\/api\/kiosk\/trafficentry$/i,
+];
+
+function extractNormalizedPathname(targetUrl: string): string {
+  const raw = String(targetUrl || '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw, 'http://localhost');
+    return parsed.pathname.replace(/\/+$/, '');
+  } catch {
+    const withoutQuery = raw.split(/[?#]/)[0] || '';
+    return withoutQuery.replace(/\/+$/, '');
+  }
+}
+
+/**
+ * Returns true if the target upstream URL is a gate-entry / verification POST endpoint
+ * whose backend handler dispatches the server-side gate-opening relay pulse.
+ */
+export function isGateEntryUpstreamUrl(targetUrl: string): boolean {
+  const pathname = extractNormalizedPathname(targetUrl);
+  if (!pathname) return false;
+  return GATE_ENTRY_PATH_PATTERNS.some((re) => re.test(pathname));
+}
+
+/**
+ * Extracts a normalized gate number key (e.g. "1", "2") from the request URL query string
+ * (`gn` / `gateNumber` / `gate_number`) or JSON body, defaulting to "1".
+ */
+export function extractGateKeyFromRequest(targetUrl: string, body?: unknown): string {
+  const cleanGate = (val: unknown): string => {
+    if (val === undefined || val === null) return '';
+    const digits = String(val).trim().replace(/[^\d]/g, '');
+    if (!digits) return '';
+    const num = Number.parseInt(digits, 10);
+    return Number.isFinite(num) && num > 0 ? String(num) : '';
+  };
+
+  try {
+    const parsed = new URL(String(targetUrl || '').trim(), 'http://localhost');
+    const fromQuery =
+      cleanGate(parsed.searchParams.get('gn')) ||
+      cleanGate(parsed.searchParams.get('gateNumber')) ||
+      cleanGate(parsed.searchParams.get('gate_number')) ||
+      cleanGate(parsed.searchParams.get('GateNumber'));
+    if (fromQuery) return fromQuery;
+  } catch {
+    // Ignore malformed URL and inspect body below
+  }
+
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    const obj = body as Record<string, unknown>;
+    const fromBody =
+      cleanGate(obj.gn) ||
+      cleanGate(obj.gateNumber) ||
+      cleanGate(obj.GateNumber) ||
+      cleanGate(obj.gate_number);
+    if (fromBody) return fromBody;
+  }
+
+  return '1';
+}
+
+/**
+ * Determines whether the kiosk client may try an alternate fallback gate-entry endpoint
+ * after receiving a response from the primary entry endpoint.
+ *
+ * CRITICAL: Never fall back on HTTP 2xx (unless the body is an HTML 404/SPA page), 400, 422, or 5xx,
+ * because the primary server handler may have already registered the turn and pulsed the gate relay.
+ */
+export function shouldFallbackAfterEntryStatus(status: number, rawBody?: string): boolean {
+  const trimmed = String(rawBody || '')
+    .replace(/^\uFEFF/, '')
+    .trim()
+    .toLowerCase();
+  const isHtml = trimmed.startsWith('<!doctype html') || trimmed.startsWith('<html');
+  if (isHtml) return true;
+  return status === 404 || status === 405 || status === 415;
+}
+
+/**
+ * Determines whether a backend response to a gate-entry POST indicates that the entry
+ * was accepted / gate was opened by the server (so duplicate requests within the cooldown
+ * window must be deduplicated instead of pulsing the gate relay a second time).
+ */
+export function isEntryResponseGateOpeningSuccess(
+  status: number,
+  rawBody: string,
+  targetUrl?: string
+): boolean {
+  if (status < 200 || status >= 300) return false;
+
+  const trimmed = String(rawBody || '')
+    .replace(/^\uFEFF/, '')
+    .trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('<!doctype html') || lower.startsWith('<html')) {
+    return false;
+  }
+
+  const pathname = extractNormalizedPathname(targetUrl || '');
+  const isFastOrNoCompareUrl = FAST_OR_NOCOMPARE_PATH_PATTERNS.some((re) => re.test(pathname));
+
+  const parsedVerify = parseVerificationResponse(trimmed, {
+    allowNoCompareApproval: isFastOrNoCompareUrl,
+  });
+  if (parsedVerify.kind === 'approved') {
+    return true;
+  }
+
+  // Also check explicit JSON signals for fast_1 / fast_2 / server-opened responses
+  try {
+    const json = JSON.parse(trimmed) as unknown;
+    if (json && typeof json === 'object' && !Array.isArray(json)) {
+      const obj = json as Record<string, unknown>;
+      const inner =
+        obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+          ? (obj.data as Record<string, unknown>)
+          : obj;
+
+      const gateOpenedFlag =
+        inner.gateOpened === true ||
+        inner.GateOpened === true ||
+        obj.gateOpened === true ||
+        obj.GateOpened === true ||
+        inner.alreadyOpenedByServer === true ||
+        obj.alreadyOpenedByServer === true;
+      if (gateOpenedFlag) return true;
+
+      if (isFastOrNoCompareUrl) {
+        const entry = parseTrafficEntryResponse(obj);
+        if (entry.ok) return true;
+      }
+    } else if (isFastOrNoCompareUrl && (typeof json === 'number' || typeof json === 'string')) {
+      const digits = String(json).replace(/[^\d]/g, '');
+      if (digits && Number.parseInt(digits, 10) > 0) return true;
+    }
+  } catch {
+    // Plain numeric turn response on fast/no-compare endpoints (e.g. "1055")
+    if (isFastOrNoCompareUrl && /^\d+$/.test(trimmed) && Number.parseInt(trimmed, 10) > 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Validates and normalizes POST /api/Kiosk/PreRegister JSON payload
  */
@@ -1891,6 +2408,9 @@ export function isConfigValid(config: GateConfig): boolean {
 export function parseViewFromHash(hash: string): ActiveView {
   const clean = (hash || '').replace(/^#\/?/, '').trim().toLowerCase();
   if (clean === 'kiosk-branch' || clean === 'branch') return 'kiosk_branch';
+  if (clean === 'kiosk-cameras' || clean === 'cameras' || clean === 'camera-settings') {
+    return 'kiosk_cameras';
+  }
   return 'kiosk_express';
 }
 
@@ -1898,6 +2418,8 @@ export function viewToHash(view: ActiveView): string {
   switch (view) {
     case 'kiosk_branch':
       return '#kiosk-branch';
+    case 'kiosk_cameras':
+      return '#kiosk-cameras';
     case 'kiosk_express':
     default:
       return '#kiosk-express';
@@ -2045,7 +2567,7 @@ export function generateAppConfigXml(config: GateConfig): string {
 \t\t<add key="faceCameraRotation" value="${esc(config.faceCameraRotation)}"/>
 \t\t<add key="madrakCameraRotationCart" value="${esc(config.madrakCameraRotationCart)}"/>
 \t\t<add key="madrakCameraRotationDocs" value="${esc(config.madrakCameraRotationDocs)}"/>
-\t\t<add key="trafficMode" value="${esc(config.trafficMode || 'normal')}"/>
+\t\t<add key="trafficMode" value="${esc(config.trafficMode === 'normal_no_match' ? 'normal_no_compare' : config.trafficMode || 'normal_no_compare')}"/>
 \t\t<add key="syncTrafficModeFromServer" value="${esc(config.syncTrafficModeFromServer ?? true)}"/>
 \t</appSettings>
 </configuration>`;
@@ -2078,11 +2600,13 @@ export function parseKioskLaunchOptions(search: string): KioskLaunchOptions {
   const rawGate = params.get('gate')?.trim();
   const gateNumber = rawGate && /^\d{1,3}$/.test(rawGate) ? rawGate : undefined;
 
-  const rawMode = params.get('mode')?.trim().toLowerCase();
+  const rawMode = params.get('mode')?.trim().toLowerCase().replace(/[\s-]+/g, '_');
   const trafficMode: KioskTrafficMode | undefined =
     rawMode === 'normal' || rawMode === 'fast_1' || rawMode === 'fast_2'
       ? rawMode
-      : undefined;
+      : rawMode === 'normal_no_match' || rawMode === 'normal_no_compare'
+        ? 'normal_no_match'
+        : undefined;
 
   const rawServer = params.get('server')?.trim();
   let backendUrl: string | undefined;
@@ -2137,6 +2661,13 @@ export interface RuntimeServiceOverrides {
   faceCenterThreshold?: number;
   faceCameraIndex?: number;
   madrakCameraIndex?: number;
+  faceCameraDeviceId?: string;
+  madrakCameraDeviceId?: string;
+  faceCameraLabel?: string;
+  madrakCameraLabel?: string;
+  faceCameraMirror?: boolean;
+  madrakCameraMirror?: boolean;
+  swapDualCameras?: boolean;
   faceCameraRotation?: number;
   madrakCameraRotationCart?: number;
   madrakCameraRotationDocs?: number;
@@ -2226,11 +2757,16 @@ export function parseAppConfigXml(xmlContent: string): RuntimeServiceOverrides {
     extractHttpOrigin(signalServer) ||
     extractHttpOrigin(serverRelayAddress);
 
-  const rawTraffic = get('trafficMode', 'kioskTrafficMode')?.toLowerCase();
+  const rawTraffic = get('trafficMode', 'kioskTrafficMode')
+    ?.trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
   const trafficMode: KioskTrafficMode | undefined =
     rawTraffic === 'normal' || rawTraffic === 'fast_1' || rawTraffic === 'fast_2'
       ? rawTraffic
-      : undefined;
+      : rawTraffic === 'normal_no_match' || rawTraffic === 'normal_no_compare'
+        ? 'normal_no_match'
+        : undefined;
 
   const rawApiMode = get('apiMode')?.toLowerCase();
   const apiMode: 'kiosk_v2' | 'legacy' | undefined =
@@ -2423,6 +2959,27 @@ export function parseEnvRuntimeOverrides(
   const madrakCameraIndex = parseIntVal(get('MADRAK_CAMERA_INDEX'));
   if (madrakCameraIndex !== undefined) out.madrakCameraIndex = madrakCameraIndex;
 
+  const faceCameraDeviceId = get('FACE_CAMERA_DEVICE_ID');
+  if (faceCameraDeviceId) out.faceCameraDeviceId = faceCameraDeviceId;
+
+  const madrakCameraDeviceId = get('MADRAK_CAMERA_DEVICE_ID');
+  if (madrakCameraDeviceId) out.madrakCameraDeviceId = madrakCameraDeviceId;
+
+  const faceCameraLabel = get('FACE_CAMERA_LABEL');
+  if (faceCameraLabel) out.faceCameraLabel = faceCameraLabel;
+
+  const madrakCameraLabel = get('MADRAK_CAMERA_LABEL');
+  if (madrakCameraLabel) out.madrakCameraLabel = madrakCameraLabel;
+
+  const faceCameraMirror = parseBool(get('FACE_CAMERA_MIRROR'));
+  if (faceCameraMirror !== undefined) out.faceCameraMirror = faceCameraMirror;
+
+  const madrakCameraMirror = parseBool(get('MADRAK_CAMERA_MIRROR'));
+  if (madrakCameraMirror !== undefined) out.madrakCameraMirror = madrakCameraMirror;
+
+  const swapDualCameras = parseBool(get('SWAP_DUAL_CAMERAS'));
+  if (swapDualCameras !== undefined) out.swapDualCameras = swapDualCameras;
+
   const faceCameraRotation = parseIntVal(get('FACE_CAMERA_ROTATION'));
   if (faceCameraRotation !== undefined) out.faceCameraRotation = faceCameraRotation;
 
@@ -2436,9 +2993,14 @@ export function parseEnvRuntimeOverrides(
     out.madrakCameraRotationDocs = madrakCameraRotationDocs;
   }
 
-  const trafficMode = get('TRAFFIC_MODE', 'DADBAN_TRAFFIC_MODE')?.toLowerCase();
+  const trafficMode = get('TRAFFIC_MODE', 'DADBAN_TRAFFIC_MODE')
+    ?.trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
   if (trafficMode === 'normal' || trafficMode === 'fast_1' || trafficMode === 'fast_2') {
     out.trafficMode = trafficMode;
+  } else if (trafficMode === 'normal_no_match' || trafficMode === 'normal_no_compare') {
+    out.trafficMode = 'normal_no_match';
   }
 
   const syncTraffic = parseBool(get('SYNC_TRAFFIC_MODE_FROM_SERVER'));
@@ -2450,6 +3012,124 @@ export function parseEnvRuntimeOverrides(
   }
 
   return out;
+}
+
+export const ALLOWED_PERSISTABLE_ENV_KEYS = new Set<string>([
+  'FACE_CAMERA_INDEX',
+  'MADRAK_CAMERA_INDEX',
+  'FACE_CAMERA_DEVICE_ID',
+  'MADRAK_CAMERA_DEVICE_ID',
+  'FACE_CAMERA_LABEL',
+  'MADRAK_CAMERA_LABEL',
+  'FACE_CAMERA_ROTATION',
+  'MADRAK_CAMERA_ROTATION_CART',
+  'MADRAK_CAMERA_ROTATION_DOCS',
+  'FACE_CAMERA_MIRROR',
+  'MADRAK_CAMERA_MIRROR',
+  'SWAP_DUAL_CAMERAS',
+  'FACE_CENTER_THRESHOLD',
+  'TRAFFIC_MODE',
+  'SYNC_TRAFFIC_MODE_FROM_SERVER',
+  'GATE_NUMBER',
+  'BRANCH_NAME',
+  'PRINTER_NAME',
+]);
+
+function formatSafeEnvValue(raw: string | number | boolean): string {
+  if (typeof raw === 'number' || typeof raw === 'boolean') {
+    return String(raw);
+  }
+  // Strip CR/LF/NUL to strictly prevent .env line injection
+  const cleaned = String(raw).replace(/[\r\n\0]+/g, ' ').trim();
+  if (cleaned === '') return '""';
+  if (/^[A-Za-z0-9_.:/-]+$/.test(cleaned)) {
+    return cleaned;
+  }
+  const escaped = cleaned.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `"${escaped}"`;
+}
+
+/**
+ * Safely updates or appends allowlisted KEY=VALUE entries in a `.env` file string,
+ * preserving existing comments, formatting, and unrelated keys (such as secrets/PORT).
+ */
+export function upsertEnvFileContent(
+  existingContent: string,
+  updates: Record<string, string | number | boolean | undefined>
+): string {
+  const sanitizedEntries: Array<[string, string]> = [];
+  for (const [rawKey, rawVal] of Object.entries(updates)) {
+    if (rawVal === undefined) continue;
+    const key = rawKey.trim().toUpperCase();
+    if (!ALLOWED_PERSISTABLE_ENV_KEYS.has(key)) continue;
+    sanitizedEntries.push([key, formatSafeEnvValue(rawVal)]);
+  }
+
+  if (sanitizedEntries.length === 0) return existingContent;
+
+  const pending = new Map<string, string>(sanitizedEntries);
+  const eol = existingContent.includes('\r\n') ? '\r\n' : '\n';
+  const lines = existingContent ? existingContent.split(/\r?\n/) : [];
+  const nextLines: string[] = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) {
+      nextLines.push(line);
+      continue;
+    }
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx <= 0) {
+      nextLines.push(line);
+      continue;
+    }
+    const key = trimmed.slice(0, eqIdx).trim().replace(/^export\s+/i, '').toUpperCase();
+    if (pending.has(key)) {
+      nextLines.push(`${key}=${pending.get(key)}`);
+      pending.delete(key);
+    } else {
+      nextLines.push(line);
+    }
+  }
+
+  if (pending.size > 0) {
+    if (nextLines.length > 0 && nextLines[nextLines.length - 1].trim() !== '') {
+      nextLines.push('');
+    }
+    nextLines.push('# --- تنظیمات دوربین‌ها و کیوسک (ذخیره‌شده از رابط کاربری) ---');
+    for (const [k, v] of pending.entries()) {
+      nextLines.push(`${k}=${v}`);
+    }
+  }
+
+  return `${nextLines.join(eol)}${nextLines[nextLines.length - 1] === '' ? '' : eol}`;
+}
+
+/**
+ * Builds the canonical `.env` key-value map for camera selection, rotation, mirror, and centering.
+ */
+export function buildCameraEnvUpdates(config: GateConfig): Record<string, string | number | boolean> {
+  const normalizedTraffic =
+    config.trafficMode === 'normal_no_match'
+      ? 'normal_no_compare'
+      : config.trafficMode || 'normal_no_compare';
+  return {
+    FACE_CAMERA_INDEX: Math.max(0, Math.trunc(config.faceCameraIndex || 0)),
+    MADRAK_CAMERA_INDEX: Math.max(0, Math.trunc(config.madrakCameraIndex ?? 1)),
+    FACE_CAMERA_DEVICE_ID: (config.faceCameraDeviceId || '').trim(),
+    MADRAK_CAMERA_DEVICE_ID: (config.madrakCameraDeviceId || '').trim(),
+    FACE_CAMERA_LABEL: (config.faceCameraLabel || '').trim(),
+    MADRAK_CAMERA_LABEL: (config.madrakCameraLabel || '').trim(),
+    FACE_CAMERA_ROTATION: normalizeCameraRotationDeg(config.faceCameraRotation),
+    MADRAK_CAMERA_ROTATION_CART: normalizeCameraRotationDeg(config.madrakCameraRotationCart),
+    MADRAK_CAMERA_ROTATION_DOCS: normalizeCameraRotationDeg(config.madrakCameraRotationDocs),
+    FACE_CAMERA_MIRROR: config.faceCameraMirror !== false,
+    MADRAK_CAMERA_MIRROR: Boolean(config.madrakCameraMirror),
+    SWAP_DUAL_CAMERAS: Boolean(config.swapDualCameras),
+    FACE_CENTER_THRESHOLD: Math.max(15, Math.min(180, Math.trunc(config.faceCenterThreshold || 50))),
+    TRAFFIC_MODE: normalizedTraffic,
+    SYNC_TRAFFIC_MODE_FROM_SERVER: config.syncTrafficModeFromServer !== false,
+  };
 }
 
 /**
@@ -2496,6 +3176,27 @@ export function mergeWindowsRuntimeOverrides(
   if (typeof serviceCfg?.madrakCameraIndex === 'number') {
     next.madrakCameraIndex = serviceCfg.madrakCameraIndex;
   }
+  if (typeof serviceCfg?.faceCameraDeviceId === 'string') {
+    next.faceCameraDeviceId = serviceCfg.faceCameraDeviceId;
+  }
+  if (typeof serviceCfg?.madrakCameraDeviceId === 'string') {
+    next.madrakCameraDeviceId = serviceCfg.madrakCameraDeviceId;
+  }
+  if (typeof serviceCfg?.faceCameraLabel === 'string') {
+    next.faceCameraLabel = serviceCfg.faceCameraLabel;
+  }
+  if (typeof serviceCfg?.madrakCameraLabel === 'string') {
+    next.madrakCameraLabel = serviceCfg.madrakCameraLabel;
+  }
+  if (typeof serviceCfg?.faceCameraMirror === 'boolean') {
+    next.faceCameraMirror = serviceCfg.faceCameraMirror;
+  }
+  if (typeof serviceCfg?.madrakCameraMirror === 'boolean') {
+    next.madrakCameraMirror = serviceCfg.madrakCameraMirror;
+  }
+  if (typeof serviceCfg?.swapDualCameras === 'boolean') {
+    next.swapDualCameras = serviceCfg.swapDualCameras;
+  }
   if (typeof serviceCfg?.faceCameraRotation === 'number') {
     next.faceCameraRotation = serviceCfg.faceCameraRotation;
   }
@@ -2523,7 +3224,7 @@ export function mergeWindowsRuntimeOverrides(
 
   const modeOverride = launchOpts?.trafficMode || serviceCfg?.trafficMode;
   if (modeOverride) {
-    next.trafficMode = modeOverride;
+    next.trafficMode = normalizeTrafficModeValue(modeOverride);
     if (launchOpts?.trafficMode) {
       next.syncTrafficModeFromServer = false;
     }
@@ -2556,6 +3257,10 @@ export function selectDualKioskCameras(
   indices: {
     faceCameraIndex?: number;
     madrakCameraIndex?: number;
+    faceCameraDeviceId?: string;
+    madrakCameraDeviceId?: string;
+    faceCameraLabel?: string;
+    madrakCameraLabel?: string;
     swapDualCameras?: boolean;
   } = {}
 ): DualCameraSelection {
@@ -2571,6 +3276,52 @@ export function selectDualKioskCameras(
       madrakDevice: null,
       autoDetectedLabels: false,
       cameraCount: 0,
+    };
+  }
+
+  const findExplicit = (
+    preferredId?: string,
+    preferredLabel?: string
+  ): VideoInputDescriptor | null => {
+    const cleanId = (preferredId || '').trim();
+    if (cleanId) {
+      const byId = realCams.find((d) => d.deviceId === cleanId);
+      if (byId) return byId;
+    }
+    const cleanLabel = (preferredLabel || '').trim().toLowerCase();
+    if (cleanLabel) {
+      const byExactLabel = realCams.find((d) => (d.label || '').trim().toLowerCase() === cleanLabel);
+      if (byExactLabel) return byExactLabel;
+    }
+    return null;
+  };
+
+  const explicitFace = findExplicit(indices.faceCameraDeviceId, indices.faceCameraLabel);
+  const explicitMadrak = findExplicit(indices.madrakCameraDeviceId, indices.madrakCameraLabel);
+
+  if (explicitFace || explicitMadrak) {
+    const fallbackFace =
+      explicitFace ||
+      pool.find((d) => d.deviceId !== explicitMadrak?.deviceId) ||
+      pool[0] ||
+      null;
+    const fallbackMadrak =
+      explicitMadrak ||
+      pool.find((d) => d.deviceId !== fallbackFace?.deviceId) ||
+      null;
+    if (indices.swapDualCameras && fallbackFace && fallbackMadrak) {
+      return {
+        faceDevice: fallbackMadrak,
+        madrakDevice: fallbackFace,
+        autoDetectedLabels: false,
+        cameraCount: pool.length,
+      };
+    }
+    return {
+      faceDevice: fallbackFace,
+      madrakDevice: fallbackMadrak,
+      autoDetectedLabels: false,
+      cameraCount: pool.length,
     };
   }
 
@@ -3049,7 +3800,8 @@ export function rotateCameraStep90(
 }
 
 /**
- * Returns Tailwind classes to render a live <video> element rotated cleanly without inline styles.
+ * Returns transform-based CSS classes (Edge 80+ / Windows 7-11 compatible)
+ * to render a live <video> or fallback <img> element rotated cleanly without inline styles.
  */
 export function getCameraVideoRotationClasses(
   degInput: number | undefined,
@@ -3059,26 +3811,737 @@ export function getCameraVideoRotationClasses(
   if (mode === 'cover-fullscreen') {
     switch (deg) {
       case 90:
-        return 'h-[100vw] w-[100dvh] max-w-none shrink-0 rotate-90 object-cover';
+        return 'kiosk-cam-cover-90';
       case 180:
-        return 'h-full w-full rotate-180 object-cover';
+        return 'kiosk-cam-cover-180';
       case 270:
-        return 'h-[100vw] w-[100dvh] max-w-none shrink-0 rotate-[270deg] object-cover';
+        return 'kiosk-cam-cover-270';
       default:
-        return 'h-full w-full object-cover';
+        return 'kiosk-cam-cover-0';
     }
   }
 
   switch (deg) {
     case 90:
-      return 'h-full w-full object-contain rotate-90 scale-75';
+      return 'kiosk-cam-contain-90';
     case 180:
-      return 'h-full w-full object-contain rotate-180';
+      return 'kiosk-cam-contain-180';
     case 270:
-      return 'h-full w-full object-contain rotate-[270deg] scale-75';
+      return 'kiosk-cam-contain-270';
     default:
-      return 'h-full w-full object-contain';
+      return 'kiosk-cam-contain-0';
   }
+}
+
+/**
+ * Computes a stable fingerprint of camera-related configuration keys so that
+ * external `.env` / `App.config` edits cleanly override stale browser localStorage cache.
+ */
+export function buildCameraConfigFingerprint(cfg: {
+  faceCameraIndex?: number;
+  madrakCameraIndex?: number;
+  faceCameraDeviceId?: string;
+  madrakCameraDeviceId?: string;
+  faceCameraLabel?: string;
+  madrakCameraLabel?: string;
+  faceCameraRotation?: number;
+  madrakCameraRotationCart?: number;
+  madrakCameraRotationDocs?: number;
+  faceCameraMirror?: boolean;
+  madrakCameraMirror?: boolean;
+  swapDualCameras?: boolean;
+  faceCenterThreshold?: number;
+} | null | undefined): string {
+  if (!cfg) return '';
+  return JSON.stringify({
+    fi: cfg.faceCameraIndex ?? null,
+    mi: cfg.madrakCameraIndex ?? null,
+    fd: cfg.faceCameraDeviceId ?? '',
+    md: cfg.madrakCameraDeviceId ?? '',
+    fl: cfg.faceCameraLabel ?? '',
+    ml: cfg.madrakCameraLabel ?? '',
+    fr: cfg.faceCameraRotation !== undefined ? normalizeCameraRotationDeg(cfg.faceCameraRotation) : null,
+    mc: cfg.madrakCameraRotationCart !== undefined ? normalizeCameraRotationDeg(cfg.madrakCameraRotationCart) : null,
+    mdo: cfg.madrakCameraRotationDocs !== undefined ? normalizeCameraRotationDeg(cfg.madrakCameraRotationDocs) : null,
+    fm: cfg.faceCameraMirror ?? null,
+    mm: cfg.madrakCameraMirror ?? null,
+    sw: cfg.swapDualCameras ?? null,
+    ft: cfg.faceCenterThreshold ?? null,
+  });
+}
+
+export interface SanitizedPrintReceipt {
+  ticketNumber: string;
+  branchName: string;
+  gateNumber: string;
+  jalaliDate: string;
+  timeStr: string;
+  printerName: string;
+  departmentName?: string;
+  departmentLocation?: string;
+  hostName?: string;
+  visitorName?: string;
+  companionsCount: number;
+  trackingCode?: string;
+}
+
+/**
+ * Validates and sanitizes receipt fields before handing them to the local thermal printer service.
+ */
+export function sanitizeReceiptForPrint(raw: unknown): SanitizedPrintReceipt | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const src = raw as Record<string, unknown>;
+  const cleanText = (val: unknown, maxLen: number): string =>
+    typeof val === 'string' || typeof val === 'number'
+      ? String(val)
+          .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
+          .trim()
+          .slice(0, maxLen)
+      : '';
+
+  const ticketNumber = cleanText(src.ticketNumber, 32);
+  if (!ticketNumber || ticketNumber === '0') return null;
+
+  const branchName = cleanText(src.branchName, 120) || 'مجتمع قضایی دادبان';
+  const gateNumber = cleanText(src.gateNumber, 16) || '1';
+  const jalaliDate = cleanText(src.jalaliDate, 32) || '';
+  const timeStr = cleanText(src.timeStr, 32) || '';
+  const printerName = cleanText(src.printerName, 120) || 'POS80';
+  const departmentName = cleanText(src.departmentName, 120) || undefined;
+  const departmentLocation = cleanText(src.departmentLocation, 140) || undefined;
+  const hostName = cleanText(src.hostName, 80) || undefined;
+  const visitorName = cleanText(src.visitorName, 80) || undefined;
+  const trackingCode = cleanText(src.trackingCode, 64) || undefined;
+  const rawComp = Number(src.companionsCount ?? 0);
+  const companionsCount = Number.isFinite(rawComp) && rawComp > 0 ? Math.min(20, Math.trunc(rawComp)) : 0;
+
+  return {
+    ticketNumber,
+    branchName,
+    gateNumber,
+    jalaliDate,
+    timeStr,
+    printerName,
+    departmentName,
+    departmentLocation,
+    hostName,
+    visitorName,
+    companionsCount,
+    trackingCode,
+  };
+}
+
+export type CameraFailoverReason =
+  | 'all_ok'
+  | 'probe_pending'
+  | 'simulation'
+  | 'madrak_down_single_face'
+  | 'face_down_single_card'
+  | 'both_cameras_down_fast2';
+
+export interface CameraFailoverDecision {
+  configuredMode: KioskTrafficMode;
+  effectiveMode: KioskTrafficMode;
+  singleCameraMode: 'none' | 'face_only' | 'card_only';
+  failoverActive: boolean;
+  reason: CameraFailoverReason;
+  logMessageFa: string | null;
+}
+
+/**
+ * Returns true if a MediaStream-like object has at least one live video track.
+ */
+export function hasStreamLiveVideoTrack(
+  stream: { getVideoTracks?: () => Array<{ readyState?: string }> } | null | undefined
+): boolean {
+  if (!stream || typeof stream.getVideoTracks !== 'function') return false;
+  try {
+    const tracks = stream.getVideoTracks();
+    return tracks.some((t) => !t?.readyState || t.readyState === 'live');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Decides the effective kiosk operating mode based on live camera health:
+ * - Both cameras healthy: preserve configured mode.
+ * - Only face camera healthy: continue with face camera only (`fast_1`).
+ * - Only document/card camera healthy: continue with card camera only (`card_only` -> `normal_no_match`).
+ * - Both cameras disconnected/broken: automatically switch to `fast_2` (no-photo instant ticket).
+ * Non-live simulation mode or incomplete initial probe keeps configuredMode unchanged.
+ */
+export function resolveCameraFailoverMode(input: {
+  configuredMode: KioskTrafficMode;
+  hasFaceCamera: boolean;
+  hasMadrakCamera: boolean;
+  camerasProbed: boolean;
+  isLiveMode: boolean;
+}): CameraFailoverDecision {
+  const { configuredMode, hasFaceCamera, hasMadrakCamera, camerasProbed, isLiveMode } = input;
+
+  if (!isLiveMode) {
+    return {
+      configuredMode,
+      effectiveMode: configuredMode,
+      singleCameraMode: 'none',
+      failoverActive: false,
+      reason: 'simulation',
+      logMessageFa: null,
+    };
+  }
+
+  if (!camerasProbed) {
+    return {
+      configuredMode,
+      effectiveMode: configuredMode,
+      singleCameraMode: 'none',
+      failoverActive: false,
+      reason: 'probe_pending',
+      logMessageFa: null,
+    };
+  }
+
+  // Both cameras offline/broken -> switch directly to fast_2
+  if (!hasFaceCamera && !hasMadrakCamera) {
+    return {
+      configuredMode,
+      effectiveMode: 'fast_2',
+      singleCameraMode: 'none',
+      failoverActive: configuredMode !== 'fast_2',
+      reason: 'both_cameras_down_fast2',
+      logMessageFa:
+        configuredMode !== 'fast_2'
+          ? 'هر دو دوربین قطع یا خراب است — سوئیچ خودکار به تردد سریع نوع ۲'
+          : null,
+    };
+  }
+
+  // Configured fast_2 doesn't need cameras at all
+  if (configuredMode === 'fast_2') {
+    return {
+      configuredMode,
+      effectiveMode: 'fast_2',
+      singleCameraMode: 'none',
+      failoverActive: false,
+      reason: 'all_ok',
+      logMessageFa: null,
+    };
+  }
+
+  // Document/card camera offline, face camera healthy -> continue with face camera only (fast_1)
+  if (hasFaceCamera && !hasMadrakCamera) {
+    const needsSwitch = configuredMode === 'normal' || configuredMode === 'normal_no_match';
+    return {
+      configuredMode,
+      effectiveMode: needsSwitch ? 'fast_1' : configuredMode,
+      singleCameraMode: needsSwitch ? 'face_only' : 'none',
+      failoverActive: needsSwitch,
+      reason: 'madrak_down_single_face',
+      logMessageFa: needsSwitch
+        ? 'دوربین کارت ملی قطع است — ادامه کار با یک دوربین (چهره / سریع ۱)'
+        : null,
+    };
+  }
+
+  // Face camera offline, document/card camera healthy -> continue with card camera only
+  if (!hasFaceCamera && hasMadrakCamera) {
+    return {
+      configuredMode,
+      effectiveMode: 'normal_no_match',
+      singleCameraMode: 'card_only',
+      failoverActive: true,
+      reason: 'face_down_single_card',
+      logMessageFa: 'دوربین چهره قطع است — ادامه کار با یک دوربین (کارت ملی بدون تطبیق)',
+    };
+  }
+
+  return {
+    configuredMode,
+    effectiveMode: configuredMode,
+    singleCameraMode: 'none',
+    failoverActive: false,
+    reason: 'all_ok',
+    logMessageFa: null,
+  };
+}
+
+/**
+ * Returns true if the local server returned a status indicating an endpoint does
+ * not exist on an older backend version (404/405), so clients can fall back quietly.
+ */
+export function shouldDisableEndpointAfterStatus(status?: number): boolean {
+  return status === 404 || status === 405;
+}
+
+/**
+ * Formats a compact hardware health string compatible with legacy/new HealthReport.Status.
+ */
+export function buildClientHealthStatusString(input: {
+  hasFaceCamera: boolean;
+  hasMadrakCamera: boolean;
+  failoverReason: CameraFailoverReason;
+  effectiveMode: KioskTrafficMode;
+  printerWarning?: string;
+  online: boolean;
+}): string {
+  const parts = [
+    input.online ? 'ONLINE' : 'OFFLINE',
+    `mode=${input.effectiveMode}`,
+    `face=${input.hasFaceCamera ? 'ok' : 'down'}`,
+    `card=${input.hasMadrakCamera ? 'ok' : 'down'}`,
+    `failover=${input.failoverReason}`,
+  ];
+  if (input.printerWarning && input.printerWarning.trim()) {
+    parts.push('printer=warn');
+  }
+  return parts.join(';');
+}
+
+function parseHHMMToMinutes(value: string | undefined): number | null {
+  if (!value || typeof value !== 'string') return null;
+  const match = value.trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return null;
+  const hh = Number(match[1]);
+  const mm = Number(match[2]);
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return null;
+  }
+  return hh * 60 + mm;
+}
+
+/**
+ * Checks whether local time falls inside configured operating "quiet hours"
+ * (supports overnight ranges such as 22:00 -> 06:00). Client-side only; zero backend dependency.
+ */
+export function isWithinQuietHours(
+  now: Date,
+  enabled?: boolean,
+  startHHMM = '22:00',
+  endHHMM = '06:00'
+): boolean {
+  if (!enabled) return false;
+  const start = parseHHMMToMinutes(startHHMM);
+  const end = parseHHMMToMinutes(endHHMM);
+  if (start === null || end === null || start === end) return false;
+  const current = now.getHours() * 60 + now.getMinutes();
+  if (start < end) {
+    return current >= start && current < end;
+  }
+  // Overnight span (e.g., 22:00 -> 06:00)
+  return current >= start || current < end;
+}
+
+/**
+ * Decides whether a safe nightly idle browser reload should happen once per calendar day
+ * (default 03:00-03:04 local time) to reclaim memory on 24/7 kiosks.
+ */
+export function shouldPerformNightlyRefresh(input: {
+  now: Date;
+  enabled: boolean;
+  lastRefreshDateKey: string | null;
+  isIdle: boolean;
+  targetHour?: number;
+}): { shouldRefresh: boolean; dateKey: string } {
+  const { now, enabled, lastRefreshDateKey, isIdle, targetHour = 3 } = input;
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  const dateKey = `${y}-${m}-${d}`;
+  if (!enabled || !isIdle) {
+    return { shouldRefresh: false, dateKey };
+  }
+  if (lastRefreshDateKey === dateKey) {
+    return { shouldRefresh: false, dateKey };
+  }
+  const inWindow = now.getHours() === targetHour && now.getMinutes() < 5;
+  return { shouldRefresh: inWindow, dateKey };
+}
+
+export type OfflineRetryEventKind = 'help_request' | 'health_report';
+
+export interface OfflineRetryEvent {
+  id: string;
+  kind: OfflineRetryEventKind;
+  createdAtMs: number;
+  expiresAtMs: number;
+  attempts: number;
+  payload: Record<string, unknown>;
+}
+
+const OFFLINE_QUEUE_MAX_ITEMS = 20;
+
+/**
+ * Safely enqueues ONLY non-gate-opening events (`help_request`, `health_report`).
+ * Gate-opening entries are intentionally excluded so gates never open late after a visitor leaves.
+ */
+export function enqueueOfflineRetryEvent(
+  existing: OfflineRetryEvent[],
+  event: Omit<OfflineRetryEvent, 'attempts' | 'expiresAtMs'>,
+  ttlMs?: number
+): OfflineRetryEvent[] {
+  const cleaned = pruneExpiredOfflineEvents(existing, event.createdAtMs);
+  const resolvedTtl =
+    ttlMs ?? (event.kind === 'help_request' ? 2 * 60 * 1000 : 15 * 60 * 1000);
+  const nextItem: OfflineRetryEvent = {
+    ...event,
+    attempts: 0,
+    expiresAtMs: event.createdAtMs + resolvedTtl,
+  };
+
+  // Deduplicate: keep only the latest health_report, and avoid duplicate help_request IDs
+  const filtered = cleaned.filter((item) => {
+    if (event.kind === 'health_report' && item.kind === 'health_report') return false;
+    return item.id !== event.id;
+  });
+
+  const combined = [...filtered, nextItem];
+  if (combined.length <= OFFLINE_QUEUE_MAX_ITEMS) return combined;
+  return combined.slice(combined.length - OFFLINE_QUEUE_MAX_ITEMS);
+}
+
+/**
+ * Drops expired or over-retried queued events.
+ */
+export function pruneExpiredOfflineEvents(
+  items: OfflineRetryEvent[],
+  nowMs: number,
+  maxAttempts = 4
+): OfflineRetryEvent[] {
+  return items.filter(
+    (item) =>
+      item &&
+      typeof item.id === 'string' &&
+      item.expiresAtMs > nowMs &&
+      item.attempts < maxAttempts
+  );
+}
+
+/**
+ * Returns true if the target URL path belongs to a Dadban Kiosk / Legacy / Microservices / SignalR
+ * endpoint that requires the `X-Kiosk-Key` device authentication header.
+ */
+export function requiresKioskApiKeyHeader(targetUrl: string): boolean {
+  try {
+    const parsed = new URL(targetUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const rawPath = parsed.pathname.toLowerCase();
+    const cleanPath = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath;
+
+    // Match root AND IIS/reverse-proxy subpath-prefixed Dadban endpoints that accept X-Kiosk-Key or JWT:
+    // - /api/Kiosk/* & /Kiosk/* (Config, TrafficMode, Branches, Liveness, Compare, Verify, FastEntry,
+    //   Fast1, Fast2, NormalNoCompare, PreRegister, PreSelectVisit, Queue/*, Health, HelpRequest, OpenGate)
+    // - /ImageUpload/upload, /upload, /upload/, /api/Microservices/compare
+    // - /liveness, /liveness/, /api/Microservices/liveness
+    // - /Device/OpenGate
+    // - /message, /message/negotiate
+    // Anonymous endpoints (/Device/Ping, /UiData/BranchName) intentionally return false.
+    if (
+      /(?:^|\/)(?:api\/)?kiosk(?:\/|$)/.test(cleanPath) ||
+      /(?:^|\/)(?:api\/)?imageupload\/upload(?:\/|$)/.test(cleanPath) ||
+      /(?:^|\/)(?:api\/)?upload(?:\/|$)/.test(cleanPath) ||
+      /(?:^|\/)(?:api\/)?liveness(?:\/|$)/.test(cleanPath) ||
+      /(?:^|\/)api\/microservices\/(?:compare|liveness)(?:\/|$)/.test(cleanPath) ||
+      /(?:^|\/)(?:api\/)?device\/opengate(?:\/|$)/.test(cleanPath) ||
+      /(?:^|\/)message(?:\/|$)/.test(cleanPath)
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Restricts sending the private `DADBAN_KIOSK_API_KEY` / JWT only to the trusted Dadban backend host(s)
+ * configured on the server OR private RFC1918/loopback/intranet LAN hosts so an untrusted public
+ * URL can never exfiltrate the kiosk credential, while still working when an operator updates the
+ * LAN server IP or intranet hostname from the kiosk UI/App.config without editing .env.
+ */
+export function isHostAllowedForKioskKey(
+  targetUrl: string,
+  trustedBackendUrls: ReadonlyArray<string | undefined | null>
+): boolean {
+  try {
+    const target = new URL(targetUrl);
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') return false;
+    const targetHost = target.hostname.toLowerCase();
+
+    // Always allow private LAN / loopback / single-label intranet hostnames
+    if (
+      /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.|127\.|localhost$|::1$|\[::1\]$)/i.test(
+        targetHost
+      ) ||
+      /^[a-z0-9-]+$/i.test(targetHost) ||
+      /\.(local|lan|internal|intranet|corp|home\.arpa)$/i.test(targetHost)
+    ) {
+      return true;
+    }
+
+    const allowedHosts = new Set<string>();
+    for (const candidate of trustedBackendUrls) {
+      if (!candidate || typeof candidate !== 'string') continue;
+      const trimmed = candidate.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`);
+        allowedHosts.add(parsed.hostname.toLowerCase());
+      } catch {
+        // Ignore malformed configured URL
+      }
+    }
+
+    return allowedHosts.has(targetHost);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Builds the `X-Kiosk-Key` (+ `X-Api-Key` compatibility) and optional `Authorization: Bearer <JWT>`
+ * header map strictly when a credential is configured, the endpoint requires kiosk auth, and the host
+ * is a trusted Dadban backend or private LAN/intranet host.
+ */
+export function buildKioskAuthHeaders(
+  targetUrl: string,
+  apiKey: string | undefined,
+  trustedBackendUrls: ReadonlyArray<string | undefined | null>,
+  jwtToken?: string
+): Record<string, string> {
+  const key = (apiKey || '').trim();
+  const cleanJwt = (jwtToken || '').trim().replace(/^Bearer\s+/i, '').trim();
+  if (!key && !cleanJwt) return {};
+  if (!requiresKioskApiKeyHeader(targetUrl)) return {};
+  if (!isHostAllowedForKioskKey(targetUrl, trustedBackendUrls)) return {};
+  const headers: Record<string, string> = {};
+  if (key) {
+    headers['X-Kiosk-Key'] = key;
+    headers['X-Api-Key'] = key;
+  }
+  if (cleanJwt) {
+    headers['Authorization'] = `Bearer ${cleanJwt}`;
+  }
+  return headers;
+}
+
+/**
+ * Prepares authenticated SignalR `/message` connection options sending the key both in the
+ * `X-Kiosk-Key` (+ `X-Api-Key`) headers and as `?kiosk_key=<key>` (and optional JWT in
+ * `Authorization: Bearer <jwt>` + `?access_token=<jwt>`).
+ * Callers must keep the original unauthenticated `hubUrl` for logs and client events.
+ */
+export function buildAuthenticatedSignalRHubUrl(
+  hubUrl: string,
+  apiKey: string | undefined,
+  trustedBackendUrls: ReadonlyArray<string | undefined | null>,
+  jwtToken?: string
+): { connectUrl: string; headers: Record<string, string>; authenticated: boolean } {
+  const key = (apiKey || '').trim();
+  const cleanJwt = (jwtToken || '').trim().replace(/^Bearer\s+/i, '').trim();
+  if ((!key && !cleanJwt) || !isHostAllowedForKioskKey(hubUrl, trustedBackendUrls)) {
+    return { connectUrl: hubUrl, headers: {}, authenticated: false };
+  }
+  try {
+    const parsed = new URL(hubUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { connectUrl: hubUrl, headers: {}, authenticated: false };
+    }
+    const headers: Record<string, string> = {};
+    if (key) {
+      parsed.searchParams.set('kiosk_key', key);
+      headers['X-Kiosk-Key'] = key;
+      headers['X-Api-Key'] = key;
+    }
+    if (cleanJwt) {
+      parsed.searchParams.set('access_token', cleanJwt);
+      headers['Authorization'] = `Bearer ${cleanJwt}`;
+    }
+    return {
+      connectUrl: parsed.toString(),
+      headers,
+      authenticated: true,
+    };
+  } catch {
+    return { connectUrl: hubUrl, headers: {}, authenticated: false };
+  }
+}
+
+/**
+ * Redacts `kiosk_key`, `access_token`, and `Bearer` credentials from error/log strings so secrets never leak.
+ */
+export function redactKioskKeyFromText(text: string): string {
+  return text
+    .replace(/([?&](?:kiosk_key|access_token)=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(/(Bearer\s+)[^\s"',}]+/gi, '$1[REDACTED]');
+}
+
+export type KioskKeyDiagnosticState = 'sent' | 'empty' | 'host_blocked' | 'not_applicable';
+
+const INVISIBLE_ENV_CHARS_RE = /[\uFEFF\u200B-\u200F\u202A-\u202E\u2060\r\n]/g;
+
+/**
+ * Cleans a candidate kiosk secret (API key or JWT) without truncating valid `#`, `=`, `$`, `\`, or `MY_*` keys.
+ * Strips invisible BOM/zero-width characters copied from Windows/chat editors and rejects only explicit placeholders.
+ */
+export function sanitizeKioskSecretValue(raw: string | undefined | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  let val = raw.replace(INVISIBLE_ENV_CHARS_RE, '').trim();
+  if (
+    val.length >= 2 &&
+    ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
+  ) {
+    val = val.slice(1, -1).replace(INVISIBLE_ENV_CHARS_RE, '').trim();
+  }
+  if (!val) return '';
+  if (
+    /^<.*>$/.test(val) ||
+    /^(?:MY_GEMINI_API_KEY|MY_APP_URL|CHANGE_ME|REPLACE_ME|YOUR_(?:API|KIOSK|SECRET)_KEY(?:_HERE)?)$/i.test(
+      val
+    )
+  ) {
+    return '';
+  }
+  return val;
+}
+
+/**
+ * Literally parses secret keys from raw `.env` text matching standard ASP.NET Core / C# `.env` loaders.
+ * Unlike `dotenv.parse()`, this NEVER truncates unquoted `#` inside a secret (e.g. `Abc#123!`),
+ * NEVER expands `\n`/`\r`/`\t` inside double quotes, and preserves trailing `=` / `==` base64 padding.
+ */
+export function parseRawEnvSecretValue(
+  rawEnvText: string,
+  orderedKeyNames: ReadonlyArray<string>
+): { keyName: string; value: string } | null {
+  if (!rawEnvText || orderedKeyNames.length === 0) return null;
+  const wantedMap = new Map<string, string>();
+  for (const name of orderedKeyNames) {
+    wantedMap.set(name.toUpperCase(), name);
+  }
+
+  const foundValues = new Map<string, string>();
+  const lines = rawEnvText.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const cleanedLine = rawLine.replace(/^\uFEFF/, '').trim();
+    if (!cleanedLine || cleanedLine.startsWith('#')) continue;
+    const eqIdx = cleanedLine.indexOf('=');
+    if (eqIdx <= 0) continue;
+
+    const rawKey = cleanedLine
+      .slice(0, eqIdx)
+      .replace(INVISIBLE_ENV_CHARS_RE, '')
+      .trim()
+      .replace(/^export\s+/i, '')
+      .trim()
+      .toUpperCase();
+    if (!wantedMap.has(rawKey)) continue;
+
+    let rawVal = cleanedLine.slice(eqIdx + 1).replace(INVISIBLE_ENV_CHARS_RE, '').trim();
+    const isQuoted =
+      rawVal.length >= 2 &&
+      ((rawVal.startsWith('"') && rawVal.endsWith('"')) ||
+        (rawVal.startsWith("'") && rawVal.endsWith("'")));
+    if (isQuoted) {
+      rawVal = rawVal.slice(1, -1);
+    } else {
+      // Only strip an inline comment when `#` is preceded by whitespace (e.g. `secret123 # comment`).
+      // Keep `#` directly inside the secret (e.g. `Dadban#2026!Key`) intact!
+      rawVal = rawVal.replace(/\s+#.*$/, '');
+    }
+
+    const sanitized = sanitizeKioskSecretValue(rawVal);
+    if (sanitized) {
+      foundValues.set(rawKey, sanitized);
+    }
+  }
+
+  for (const name of orderedKeyNames) {
+    const val = foundValues.get(name.toUpperCase());
+    if (val) {
+      return { keyName: name, value: val };
+    }
+  }
+  return null;
+}
+
+function extractUpstreamErrorMessage(trimmedRedacted: string): string {
+  if (!trimmedRedacted || trimmedRedacted.startsWith('<')) return '';
+  try {
+    const parsed = JSON.parse(trimmedRedacted) as Record<string, unknown>;
+    const msg =
+      parsed.message ??
+      parsed.Message ??
+      parsed.error ??
+      parsed.Error ??
+      parsed.detail ??
+      parsed.Detail ??
+      parsed.title ??
+      parsed.Title;
+    if (typeof msg === 'string' && msg.trim()) {
+      return msg.trim();
+    }
+  } catch {
+    if (trimmedRedacted.length <= 180) {
+      return trimmedRedacted;
+    }
+  }
+  return '';
+}
+
+/**
+ * Formats upstream HTTP status & response body into an actionable Persian message
+ * without leaking secrets, so operators immediately see 401 API-key mismatches or backend errors.
+ */
+export function formatKioskHttpErrorFa(
+  status: number,
+  rawBody?: string,
+  kioskKeyState?: KioskKeyDiagnosticState,
+  kioskKeyMeta?: string
+): string {
+  const trimmed = redactKioskKeyFromText((rawBody || '').replace(/^\uFEFF/, '').trim());
+  const upstreamMsg = extractUpstreamErrorMessage(trimmed);
+  const mentionsApiKey = /api[\s_-]*key|x-kiosk-key|kiosk[\s_-]*key|کلید|سکرت/i.test(trimmed);
+  const safeMeta = kioskKeyMeta ? redactKioskKeyFromText(kioskKeyMeta).trim() : '';
+
+  if (status === 401 || (mentionsApiKey && kioskKeyState === 'empty')) {
+    if (kioskKeyState === 'empty') {
+      return 'کلید DADBAN_KIOSK_API_KEY در فایل .env کیوسک خالی است — مقدار دقیق کلید سرور را در .env کیوسک وارد کنید (۴۰۱)';
+    }
+    if (kioskKeyState === 'host_blocked') {
+      return 'ارسال X-Kiosk-Key به این آدرس مجاز نبود — آدرس سرور را در KIOSK_API_BASE فایل .env تنظیم کنید (۴۰۱)';
+    }
+    const isGenericUnauthorized = /^unauthorized$/i.test(upstreamMsg);
+    const baseMsg =
+      upstreamMsg && !isGenericUnauthorized
+        ? `${upstreamMsg} — کلید DADBAN_KIOSK_API_KEY را در .env کیوسک و سرور بررسی کنید (۴۰۱)`
+        : 'خطای احراز هویت دستگاه (۴۰۱) — کلید DADBAN_KIOSK_API_KEY در فایل .env کیوسک با سرور هم‌مقدار نیست یا تنظیم نشده است';
+    return safeMeta ? `${baseMsg} [${safeMeta}]` : baseMsg;
+  }
+  if (status === 403) {
+    return upstreamMsg
+      ? `${upstreamMsg} (۴۰۳)`
+      : 'عدم مجوز دسترسی دستگاه (۴۰۳) — دسترسی این کیوسک در سرور مسدود یا غیرمجاز است';
+  }
+  if (status === 502 || status === 504 || status === 0) {
+    return 'خطا در ارتباط با سرور مرکزی';
+  }
+
+  if (upstreamMsg) {
+    return status >= 400 ? `${upstreamMsg} (HTTP ${status})` : upstreamMsg;
+  }
+
+  if (status === 404) {
+    return 'مسیر درخواستی در سرور مرکزی یافت نشد (۴۰۴)';
+  }
+  if (status >= 500) {
+    return `خطای داخلی سرور مرکزی (HTTP ${status})`;
+  }
+  if (status >= 400) {
+    return `درخواست توسط سرور پذیرفته نشد (HTTP ${status})`;
+  }
+  return 'خطا در ثبت تردد در سرور';
 }
 
 

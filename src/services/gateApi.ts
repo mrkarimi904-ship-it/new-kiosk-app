@@ -1,5 +1,6 @@
 import {
   SAMPLE_KIOSK_BRANCHES,
+  buildDevicePingUrl,
   buildKioskBranchesUrl,
   buildKioskCompareUrl,
   buildKioskConfigUrl,
@@ -7,33 +8,48 @@ import {
   buildKioskFast2Url,
   buildKioskFastEntryUrl,
   buildKioskHealthUrl,
+  buildKioskHelpRequestFallbackUrl,
+  buildKioskHelpRequestPayload,
+  buildKioskHelpRequestUrl,
   buildKioskLivenessUrl,
+  buildKioskNormalNoCompareUrl,
   buildKioskPreRegisterUrl,
+  buildKioskPreSelectVisitUrl,
   buildKioskQueueUrl,
   buildKioskTrafficEntryUrl,
   buildKioskTrafficModeUrl,
   buildKioskVerifyUrl,
+  buildLegacyCompareUrls,
+  buildLegacyLivenessUrls,
   buildOpenGateUrl,
+  buildUiDataBranchNameUrl,
   buildUploadUrl,
   classifyDocumentSignature,
   computeFrameHistogramSimilarity,
+  formatKioskHttpErrorFa,
   getTrafficModeDefaults,
   hasExplicitTrafficModeField,
   matchDocumentLayoutFeatures,
   normalizeApiBase,
   normalizeKioskBranch,
   normalizeTrafficModeResponse,
+  normalizeTrafficModeValue,
+  parseKioskHelpRequestResponse,
   parseTrafficEntryResponse,
   parseVerificationResponse,
+  shouldFallbackAfterEntryStatus,
 } from '../core/kioskLogic';
+import type { KioskKeyDiagnosticState, RuntimeServiceOverrides } from '../core/kioskLogic';
 import type {
   GateConfig,
   HealthReport,
   KioskBranch,
+  KioskHelpRequestReason,
   KioskPublicConfig,
   KioskQueueRecord,
   KioskTrafficEntryPayload,
   KioskTrafficEntryResponse,
+  KioskTrafficMode,
   KioskTrafficModeConfig,
   MadrakType,
   PreRegisterPayload,
@@ -91,6 +107,19 @@ export function dataUrlToBlob(dataUrl: string): Blob {
 const workingTrafficModeEndpointCache = new Map<string, { url: string; requireExplicitKey: boolean }>();
 let localFast2TurnSequence = 2000;
 
+// Client-side per-gate in-flight coalescing maps to prevent duplicate concurrent gate-opening POSTs
+const inFlightTrafficEntryByGate = new Map<
+  string,
+  Promise<{
+    url: string;
+    ok: boolean;
+    data?: KioskTrafficEntryResponse;
+    rawBody?: string;
+    error?: string;
+  }>
+>();
+const inFlightBiometricByGate = new Map<string, Promise<UploadResponsePayload>>();
+
 function parseJsonFlexible<T>(rawBody?: string): T | undefined {
   if (!rawBody) return undefined;
   const cleaned = rawBody.replace(/^\uFEFF/, '').trim();
@@ -117,11 +146,26 @@ function parseJsonFlexible<T>(rawBody?: string): T | undefined {
   }
 }
 
+function parseKioskKeyStateHeader(raw: string | null | undefined): KioskKeyDiagnosticState | undefined {
+  if (raw === 'sent' || raw === 'empty' || raw === 'host_blocked' || raw === 'not_applicable') {
+    return raw;
+  }
+  return undefined;
+}
+
 async function proxyJsonRequest<T>(params: {
   url: string;
   method: 'GET' | 'POST' | 'PUT';
   body?: unknown;
-}): Promise<{ ok: boolean; status: number; data?: T; rawBody?: string; error?: string }> {
+}): Promise<{
+  ok: boolean;
+  status: number;
+  data?: T;
+  rawBody?: string;
+  error?: string;
+  kioskKeyState?: KioskKeyDiagnosticState;
+  kioskKeyMeta?: string;
+}> {
   try {
     const res = await fetch('/api/proxy/request', {
       method: 'POST',
@@ -133,13 +177,19 @@ async function proxyJsonRequest<T>(params: {
       status?: number;
       body?: string;
       error?: string;
+      kioskKeyState?: KioskKeyDiagnosticState;
+      kioskKeyMeta?: string;
     };
+    const kioskKeyState = parseKioskKeyStateHeader(json.kioskKeyState);
+    const kioskKeyMeta = typeof json.kioskKeyMeta === 'string' ? json.kioskKeyMeta : undefined;
     if (!json.ok) {
       return {
         ok: false,
         status: json.status ?? res.status,
         rawBody: json.body,
         error: json.error || `HTTP ${json.status ?? res.status}`,
+        kioskKeyState,
+        kioskKeyMeta,
       };
     }
     const rawTrimmed = (json.body || '').replace(/^\uFEFF/, '').trim().toLowerCase();
@@ -149,6 +199,8 @@ async function proxyJsonRequest<T>(params: {
         status: 404,
         rawBody: json.body,
         error: 'اندپوینت در بک‌اند پیاده‌سازی نشده است (پاسخ HTML دریافت شد)',
+        kioskKeyState,
+        kioskKeyMeta,
       };
     }
     const parsed = parseJsonFlexible<T>(json.body);
@@ -157,6 +209,8 @@ async function proxyJsonRequest<T>(params: {
       status: json.status ?? 200,
       data: parsed,
       rawBody: json.body,
+      kioskKeyState,
+      kioskKeyMeta,
     };
   } catch (err) {
     return {
@@ -168,13 +222,47 @@ async function proxyJsonRequest<T>(params: {
 }
 
 /**
- * GET /api/Kiosk/Config (AllowAnonymous)
+ * GET /UiData/BranchName (no auth token required)
+ * Fetches the official complex / branch title even on older servers or before API key setup.
+ */
+export async function fetchUiDataBranchName(
+  config: GateConfig
+): Promise<{ url: string; ok: boolean; branchName?: string; error?: string }> {
+  const url = buildUiDataBranchNameUrl(config);
+  if (config.executionMode === 'simulation') {
+    return { url, ok: true, branchName: config.branchName };
+  }
+  const res = await proxyJsonRequest<unknown>({ url, method: 'GET' });
+  if (!res.ok) {
+    return { url, ok: false, error: res.error };
+  }
+  let name = '';
+  if (typeof res.data === 'string') {
+    name = res.data.trim();
+  } else if (res.data && typeof res.data === 'object') {
+    const obj = res.data as Record<string, unknown>;
+    const rawName =
+      obj.branchName ?? obj.BranchName ?? obj.name ?? obj.Name ?? obj.title ?? obj.Title ?? obj.data ?? obj.Data;
+    if (typeof rawName === 'string') name = rawName.trim();
+  } else if (typeof res.rawBody === 'string') {
+    const trimmed = res.rawBody.replace(/^\uFEFF/, '').trim().replace(/^["']|["']$/g, '').trim();
+    if (trimmed && !trimmed.startsWith('<') && !trimmed.startsWith('{')) {
+      name = trimmed;
+    }
+  }
+  return name ? { url, ok: true, branchName: name } : { url, ok: false, error: 'نام واحد در پاسخ سرور خالی بود' };
+}
+
+/**
+ * GET /api/Kiosk/Config?gateNumber=&gn=&deviceId=&kioskId= (X-Kiosk-Key or JWT)
+ * Falls back to anonymous GET /UiData/BranchName for complex title on older servers.
  */
 export async function fetchKioskConfig(
   config: GateConfig
 ): Promise<{ url: string; ok: boolean; data?: KioskPublicConfig; error?: string }> {
   const url = buildKioskConfigUrl(config);
   if (config.executionMode === 'simulation') {
+    const activeMode = config.trafficMode || 'normal_no_match';
     return {
       url,
       ok: true,
@@ -182,18 +270,90 @@ export async function fetchKioskConfig(
         branchName: config.branchName,
         minCompareScore: 0.65,
         gateCount: 4,
+        kioskTrafficMode: activeMode,
+        modeCode: getTrafficModeDefaults(activeMode, config.gateNumber).modeCode,
+        serverOnlyGateOpen: true,
         serverTime: new Date().toISOString(),
       },
     };
   }
 
-  const res = await proxyJsonRequest<KioskPublicConfig>({ url, method: 'GET' });
-  return { url, ok: res.ok, data: res.data, error: res.error };
+  const res = await proxyJsonRequest<Record<string, unknown>>({ url, method: 'GET' });
+  if (!res.ok) {
+    // Graceful fallback to anonymous GET /UiData/BranchName when /api/Kiosk/Config is unavailable (e.g. legacy 404)
+    if (shouldFallbackAfterEntryStatus(res.status, res.rawBody)) {
+      const legacyBranch = await fetchUiDataBranchName(config);
+      if (legacyBranch.ok && legacyBranch.branchName) {
+        return {
+          url: legacyBranch.url,
+          ok: true,
+          data: {
+            branchName: legacyBranch.branchName,
+            minCompareScore: 0.65,
+            gateCount: 1,
+            kioskTrafficMode: config.trafficMode || 'normal_no_match',
+            serverOnlyGateOpen: true,
+            serverTime: new Date().toISOString(),
+          },
+        };
+      }
+    }
+    return {
+      url,
+      ok: false,
+      error:
+        res.status > 0
+          ? formatKioskHttpErrorFa(res.status, res.rawBody, res.kioskKeyState, res.kioskKeyMeta)
+          : res.error,
+    };
+  }
+  const raw = res.data || {};
+  const inner =
+    raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data)
+      ? (raw.data as Record<string, unknown>)
+      : raw;
+  let resolvedBranchName =
+    typeof inner.branchName === 'string' && inner.branchName.trim()
+      ? inner.branchName.trim()
+      : typeof inner.BranchName === 'string' && inner.BranchName.trim()
+        ? inner.BranchName.trim()
+        : '';
+  if (!resolvedBranchName) {
+    const fallbackBranch = await fetchUiDataBranchName(config);
+    resolvedBranchName = fallbackBranch.branchName || config.branchName;
+  }
+  const normalized: KioskPublicConfig = {
+    branchName: resolvedBranchName,
+    minCompareScore: Number(inner.minCompareScore ?? inner.MinCompareScore ?? 0.65),
+    gateCount: Number(inner.gateCount ?? inner.GateCount ?? 1),
+    kioskTrafficMode: normalizeTrafficModeValue(
+      inner.kioskTrafficMode ?? inner.trafficMode ?? inner.modeCode ?? inner.ModeCode
+    ),
+    modeCode:
+      typeof inner.modeCode === 'number'
+        ? inner.modeCode
+        : typeof inner.ModeCode === 'number'
+          ? inner.ModeCode
+          : undefined,
+    serverOnlyGateOpen:
+      inner.serverOnlyGateOpen !== undefined
+        ? Boolean(inner.serverOnlyGateOpen)
+        : inner.ServerOnlyGateOpen !== undefined
+          ? Boolean(inner.ServerOnlyGateOpen)
+          : true,
+    serverTime:
+      typeof inner.serverTime === 'string'
+        ? inner.serverTime
+        : typeof inner.ServerTime === 'string'
+          ? inner.ServerTime
+          : new Date().toISOString(),
+  };
+  return { url, ok: true, data: normalized };
 }
 
 /**
- * GET /api/Kiosk/TrafficMode?gateNumber={gateNumber}
- * Fetched at startup and periodically on the kiosk to select normal | fast_1 | fast_2.
+ * GET /api/Kiosk/TrafficMode?gateNumber=&gn=&deviceId=
+ * Fetched at startup and periodically on the kiosk to select normal | normal_no_compare | fast_1 | fast_2.
  */
 export async function fetchKioskTrafficMode(
   config: GateConfig
@@ -205,7 +365,7 @@ export async function fetchKioskTrafficMode(
   error?: string;
 }> {
   const primaryUrl = buildKioskTrafficModeUrl(config);
-  const fallback = getTrafficModeDefaults(config.trafficMode || 'normal', config.gateNumber);
+  const fallback = getTrafficModeDefaults(config.trafficMode || 'normal_no_match', config.gateNumber);
 
   if (config.executionMode === 'simulation') {
     return {
@@ -219,14 +379,14 @@ export async function fetchKioskTrafficMode(
   const base = normalizeApiBase(config);
   const gn = encodeURIComponent(config.gateNumber.trim() || '1');
   const cacheKey = `${base}|${gn}`;
+  const configUrl = buildKioskConfigUrl(config);
 
   const candidates: Array<{ url: string; requireExplicitKey: boolean }> = [
     { url: primaryUrl, requireExplicitKey: false },
     { url: `${base}/api/Kiosk/TrafficMode?gn=${gn}`, requireExplicitKey: false },
     { url: `${base}/api/Kiosk/TrafficMode/${gn}`, requireExplicitKey: false },
     { url: `${base}/api/Kiosk/TrafficMode`, requireExplicitKey: false },
-    { url: `${buildKioskConfigUrl(config)}?gateNumber=${gn}`, requireExplicitKey: true },
-    { url: buildKioskConfigUrl(config), requireExplicitKey: true },
+    { url: configUrl, requireExplicitKey: true },
   ];
 
   const cached = workingTrafficModeEndpointCache.get(cacheKey);
@@ -303,8 +463,36 @@ export async function submitKioskTrafficEntry(
   rawBody?: string;
   error?: string;
 }> {
-  const modeCode = payload.trafficMode === 'fast_1' ? 1 : 2;
   const gn = payload.gateNumber || Number.parseInt(config.gateNumber, 10) || 1;
+  const gateKey = `${config.executionMode}:${gn}`;
+  const existing = inFlightTrafficEntryByGate.get(gateKey);
+  if (existing) {
+    return existing;
+  }
+
+  const run = submitKioskTrafficEntryInternal(config, payload, gn);
+  inFlightTrafficEntryByGate.set(gateKey, run);
+  try {
+    return await run;
+  } finally {
+    if (inFlightTrafficEntryByGate.get(gateKey) === run) {
+      inFlightTrafficEntryByGate.delete(gateKey);
+    }
+  }
+}
+
+async function submitKioskTrafficEntryInternal(
+  config: GateConfig,
+  payload: KioskTrafficEntryPayload,
+  gn: number
+): Promise<{
+  url: string;
+  ok: boolean;
+  data?: KioskTrafficEntryResponse;
+  rawBody?: string;
+  error?: string;
+}> {
+  const modeCode = payload.trafficMode === 'fast_1' ? 1 : 2;
   const effectiveConfig = { ...config, gateNumber: String(gn) };
   const primaryEndpointUrl =
     payload.trafficMode === 'fast_1'
@@ -413,8 +601,8 @@ export async function submitKioskTrafficEntry(
     };
   };
 
-  const isRetryableMismatch = (status: number) =>
-    status === 400 || status === 404 || status === 405 || status === 415 || status === 422;
+  const isRetryableMismatch = (status: number, rawBody?: string) =>
+    shouldFallbackAfterEntryStatus(status, rawBody);
 
   const isNetworkDown = (status: number) => status === 0 || status === 502 || status === 504;
 
@@ -422,7 +610,15 @@ export async function submitKioskTrafficEntry(
     targetUrl: string,
     faceBlob: Blob,
     includeLegacyFilesArray = false
-  ): Promise<{ ok: boolean; status: number; data?: unknown; rawBody?: string; error?: string }> => {
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    data?: unknown;
+    rawBody?: string;
+    error?: string;
+    kioskKeyState?: KioskKeyDiagnosticState;
+    kioskKeyMeta?: string;
+  }> => {
     try {
       const form = new FormData();
       form.append('file1', faceBlob, 'face1.jpg');
@@ -435,6 +631,8 @@ export async function submitKioskTrafficEntry(
         headers: { 'x-target-url': targetUrl },
         body: form,
       });
+      const kioskKeyState = parseKioskKeyStateHeader(res.headers.get('X-Dadban-Kiosk-Key-State'));
+      const kioskKeyMeta = res.headers.get('X-Dadban-Kiosk-Key-Meta') || undefined;
       const text = await res.text();
       const trimmed = text.replace(/^\uFEFF/, '').trim().toLowerCase();
       const isHtml = trimmed.startsWith('<!doctype html') || trimmed.startsWith('<html');
@@ -444,6 +642,8 @@ export async function submitKioskTrafficEntry(
           status: isHtml ? 404 : res.status,
           rawBody: text,
           error: isHtml ? 'اندپوینت در بک‌اند یافت نشد (HTML)' : `HTTP ${res.status}`,
+          kioskKeyState,
+          kioskKeyMeta,
         };
       }
       return {
@@ -451,6 +651,8 @@ export async function submitKioskTrafficEntry(
         status: res.status,
         data: parseJsonFlexible<unknown>(text),
         rawBody: text,
+        kioskKeyState,
+        kioskKeyMeta,
       };
     } catch (err) {
       return {
@@ -480,7 +682,15 @@ export async function submitKioskTrafficEntry(
       }
     }
 
-    let lastRes: { ok: boolean; status: number; data?: unknown; rawBody?: string; error?: string } = {
+    let lastRes: {
+      ok: boolean;
+      status: number;
+      data?: unknown;
+      rawBody?: string;
+      error?: string;
+      kioskKeyState?: KioskKeyDiagnosticState;
+      kioskKeyMeta?: string;
+    } = {
       ok: false,
       status: 0,
       error: 'تصویر چهره برای ثبت تردد سریع ۱ آماده نیست',
@@ -500,8 +710,8 @@ export async function submitKioskTrafficEntry(
       }
     }
 
-    // 2) Retry JSON on POST /api/Kiosk/Fast1?gn={gn} with { faceImageBase64 }
-    if (!faceBlob || isRetryableMismatch(lastRes.status)) {
+    // 2) Retry JSON on POST /api/Kiosk/Fast1?gn={gn} ONLY when multipart endpoint returned 404/405/415/HTML
+    if (!faceBlob || isRetryableMismatch(lastRes.status, lastRes.rawBody)) {
       const jsonFast1 = await proxyJsonRequest<unknown>({
         url: primaryEndpointUrl,
         method: 'POST',
@@ -524,8 +734,8 @@ export async function submitKioskTrafficEntry(
       }
     }
 
-    // 3) Unified endpoint fallback: POST /api/Kiosk/FastEntry?gn={gn} & POST /api/Kiosk/Verify?gn={gn}
-    if (isRetryableMismatch(lastRes.status)) {
+    // 3) Unified endpoint fallback: ONLY when primary Fast1 route is absent (404/405/415/HTML)
+    if (isRetryableMismatch(lastRes.status, lastRes.rawBody)) {
       if (faceBlob) {
         const fastEntryMp = await postMultipartFace(fastEntryUrl, faceBlob, false);
         if (fastEntryMp.ok) return parseEntryResult(fastEntryUrl, fastEntryMp);
@@ -608,30 +818,48 @@ export async function submitKioskTrafficEntry(
       url: primaryEndpointUrl,
       ok: false,
       rawBody: lastRes.rawBody,
-      error: lastRes.error || `HTTP ${lastRes.status}`,
+      error:
+        lastRes.status > 0
+          ? formatKioskHttpErrorFa(lastRes.status, lastRes.rawBody, lastRes.kioskKeyState, lastRes.kioskKeyMeta)
+          : lastRes.error || 'خطا در ثبت تردد سریع ۱',
     };
   }
 
   // =========================================================================
-  // FAST_2 FLOW: POST /api/Kiosk/Fast2?gn={gn} (JSON { gn } -> FastEntry -> TrafficEntry -> Verify -> OpenGate)
+  // FAST_2 FLOW: POST /api/Kiosk/Fast2?gn={gn} (JSON -> optional multipart on 415/400 -> FastEntry -> TrafficEntry -> Verify)
   // =========================================================================
   const fast2Candidates: Array<{ url: string; body: Record<string, unknown> }> = [
-    { url: primaryEndpointUrl, body: { gn } },
-    { url: fastEntryUrl, body: { gn, gateNumber: gn, trafficMode: 'fast_2' } },
+    {
+      url: primaryEndpointUrl,
+      body: { gn, gateNumber: gn, deviceId: payload.deviceId, trafficMode: 'fast_2' },
+    },
+    {
+      url: fastEntryUrl,
+      body: { gn, gateNumber: gn, deviceId: payload.deviceId, trafficMode: 'fast_2' },
+    },
     {
       url: legacyTrafficEntryUrl,
       body: { ...payload, gn, kioskTrafficMode: 'fast_2', modeCode },
     },
-    { url: smartVerifyUrl, body: { gn } },
+    { url: smartVerifyUrl, body: { gn, gateNumber: gn } },
   ];
 
-  let lastFast2Res: { ok: boolean; status: number; data?: unknown; rawBody?: string; error?: string } = {
+  let lastFast2Res: {
+    ok: boolean;
+    status: number;
+    data?: unknown;
+    rawBody?: string;
+    error?: string;
+    kioskKeyState?: KioskKeyDiagnosticState;
+    kioskKeyMeta?: string;
+  } = {
     ok: false,
     status: 0,
     error: 'خطا در ثبت تردد سریع ۲',
   };
 
-  for (const candidate of fast2Candidates) {
+  for (let idx = 0; idx < fast2Candidates.length; idx++) {
+    const candidate = fast2Candidates[idx];
     const res = await proxyJsonRequest<unknown>({
       url: candidate.url,
       method: 'POST',
@@ -641,6 +869,17 @@ export async function submitKioskTrafficEntry(
       return parseEntryResult(candidate.url, res);
     }
     lastFast2Res = res;
+
+    // 401/403 means device API key is missing or rejected — surface immediately without falling back
+    if (res.status === 401 || res.status === 403) {
+      return {
+        url: candidate.url,
+        ok: false,
+        rawBody: res.rawBody,
+        error: formatKioskHttpErrorFa(res.status, res.rawBody, res.kioskKeyState, res.kioskKeyMeta),
+      };
+    }
+
     if (isNetworkDown(res.status)) {
       return {
         url: candidate.url,
@@ -649,43 +888,47 @@ export async function submitKioskTrafficEntry(
         error: 'خطا در ارتباط با سرور',
       };
     }
-    if (!isRetryableMismatch(res.status)) {
-      break;
-    }
-  }
 
-  // Last-resort compatibility fallback if all fast endpoints return 404/405: open gate directly via OpenGate / relay
-  if (lastFast2Res.status === 404 || lastFast2Res.status === 405) {
-    const gateRes = await triggerOpenGate(config);
-    if (gateRes.ok) {
-      const turnNumber = ++localFast2TurnSequence;
-      const now = new Date();
-      const pad = (n: number) => (n < 10 ? `0${n}` : String(n));
-      const printedAt = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(
-        now.getHours()
-      )}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
-      return {
-        url: gateRes.url,
-        ok: true,
-        rawBody: JSON.stringify({
-          ok: true,
-          fallback: 'open_gate',
-          turnNumber,
-          gateOpened: true,
-        }),
-        data: {
-          ok: true,
-          entryId: turnNumber,
-          turnNumber,
-          trackingCode: `TURN-${turnNumber}`,
-          trafficMode: 'fast_2',
-          shouldPrintTicket: true,
-          shouldOpenGate: false,
-          gateOpened: true,
-          printedAt,
-          message: 'نوبت سریع صادر و درب گیت باز شد',
-        },
-      };
+    // If primary /api/Kiosk/Fast2 rejects JSON with 415/400 (e.g. ASP.NET [FromForm]), retry ONCE with FormData
+    if (idx === 0 && (res.status === 415 || res.status === 400)) {
+      try {
+        const form = new FormData();
+        form.append('gn', String(gn));
+        form.append('gateNumber', String(gn));
+        form.append('deviceId', payload.deviceId || `kiosk-${gn}`);
+        form.append('trafficMode', 'fast_2');
+        const mpRes = await fetch('/api/proxy/upload', {
+          method: 'POST',
+          headers: { 'x-target-url': candidate.url },
+          body: form,
+        });
+        const mpKeyState = parseKioskKeyStateHeader(mpRes.headers.get('X-Dadban-Kiosk-Key-State'));
+        const mpKeyMeta = mpRes.headers.get('X-Dadban-Kiosk-Key-Meta') || undefined;
+        const mpText = await mpRes.text();
+        const mpTrimmed = mpText.replace(/^\uFEFF/, '').trim().toLowerCase();
+        const mpIsHtml = mpTrimmed.startsWith('<!doctype html') || mpTrimmed.startsWith('<html');
+        if (mpRes.ok && !mpIsHtml) {
+          return parseEntryResult(candidate.url, {
+            ok: true,
+            data: parseJsonFlexible<unknown>(mpText),
+            rawBody: mpText,
+          });
+        }
+        if (mpRes.status === 401 || mpRes.status === 403) {
+          return {
+            url: candidate.url,
+            ok: false,
+            rawBody: mpText,
+            error: formatKioskHttpErrorFa(mpRes.status, mpText, mpKeyState, mpKeyMeta),
+          };
+        }
+      } catch {
+        // Continue to next fallback only if retryable
+      }
+    }
+
+    if (!isRetryableMismatch(res.status, res.rawBody)) {
+      break;
     }
   }
 
@@ -693,7 +936,15 @@ export async function submitKioskTrafficEntry(
     url: primaryEndpointUrl,
     ok: false,
     rawBody: lastFast2Res.rawBody,
-    error: lastFast2Res.error || `HTTP ${lastFast2Res.status}`,
+    error:
+      lastFast2Res.status > 0
+        ? formatKioskHttpErrorFa(
+            lastFast2Res.status,
+            lastFast2Res.rawBody,
+            lastFast2Res.kioskKeyState,
+            lastFast2Res.kioskKeyMeta
+          )
+        : lastFast2Res.error || 'خطا در ثبت تردد سریع ۲',
   };
 }
 
@@ -712,13 +963,25 @@ export async function fetchKioskBranches(
     };
   }
 
-  const res = await proxyJsonRequest<Array<Record<string, unknown>>>({ url, method: 'GET' });
-  if (res.ok && Array.isArray(res.data)) {
-    return {
-      url,
-      ok: true,
-      branches: res.data.map((item) => normalizeKioskBranch(item)),
-    };
+  const res = await proxyJsonRequest<unknown>({ url, method: 'GET' });
+  if (res.ok && res.data) {
+    let rawList: Array<Record<string, unknown>> | null = null;
+    if (Array.isArray(res.data)) {
+      rawList = res.data as Array<Record<string, unknown>>;
+    } else if (typeof res.data === 'object') {
+      const env = res.data as Record<string, unknown>;
+      const nested = env.branches ?? env.data ?? env.items ?? env.departments;
+      if (Array.isArray(nested)) {
+        rawList = nested as Array<Record<string, unknown>>;
+      }
+    }
+    if (rawList) {
+      return {
+        url,
+        ok: true,
+        branches: rawList.map((item) => normalizeKioskBranch(item)),
+      };
+    }
   }
   return {
     url,
@@ -730,6 +993,7 @@ export async function fetchKioskBranches(
 
 /**
  * POST /api/Kiosk/Liveness (multipart/form-data: file1)
+ * Falls back to legacy /liveness, /liveness/, /api/Microservices/liveness if route is absent (404/405/HTML).
  */
 export async function runKioskLiveness(
   config: GateConfig,
@@ -742,12 +1006,12 @@ export async function runKioskLiveness(
   livenessScore: number;
   message: string;
 }> {
-  const url = buildKioskLivenessUrl(config);
+  const primaryUrl = buildKioskLivenessUrl(config);
   if (config.executionMode === 'simulation') {
     await new Promise((r) => setTimeout(r, 420));
     const isLive = config.simulationOutcome !== 'liveness_fail';
     return {
-      url,
+      url: primaryUrl,
       ok: true,
       isLive,
       livenessLabel: isLive ? 'real' : 'spoof',
@@ -756,44 +1020,85 @@ export async function runKioskLiveness(
     };
   }
 
-  const form = new FormData();
-  form.append('file1', dataUrlToBlob(faceCropDataUrl), 'face.jpg');
-  try {
-    const res = await fetch('/api/proxy/upload', {
-      method: 'POST',
-      headers: { 'x-target-url': url },
-      body: form,
-    });
-    const text = await res.text();
-    const json = JSON.parse(text) as {
-      ok?: boolean;
-      isLive?: boolean;
-      livenessLabel?: string;
-      livenessScore?: number;
-      message?: string;
-    };
-    return {
-      url,
-      ok: Boolean(json.ok ?? res.ok),
-      isLive: Boolean(json.isLive),
-      livenessLabel: json.livenessLabel || '',
-      livenessScore: Number(json.livenessScore ?? 0),
-      message: json.message || text,
-    };
-  } catch (err) {
-    return {
-      url,
-      ok: false,
-      isLive: false,
-      livenessLabel: 'error',
-      livenessScore: 0,
-      message: err instanceof Error ? err.message : 'خطا در سرویس زنده‌سنجی',
-    };
+  const blob = dataUrlToBlob(faceCropDataUrl);
+  const candidates = [primaryUrl, ...buildLegacyLivenessUrls(config)];
+  let lastError = 'خطا در سرویس زنده‌سنجی';
+
+  for (const url of candidates) {
+    const form = new FormData();
+    form.append('file1', blob, 'face.jpg');
+    try {
+      const res = await fetch('/api/proxy/upload', {
+        method: 'POST',
+        headers: { 'x-target-url': url },
+        body: form,
+      });
+      const text = await res.text();
+      const kioskKeyState = parseKioskKeyStateHeader(res.headers.get('X-Dadban-Kiosk-Key-State'));
+      const kioskKeyMeta = res.headers.get('X-Dadban-Kiosk-Key-Meta') || undefined;
+      if (shouldFallbackAfterEntryStatus(res.status, text)) {
+        lastError = formatKioskHttpErrorFa(res.status, text, kioskKeyState, kioskKeyMeta);
+        continue;
+      }
+      if (!res.ok) {
+        return {
+          url,
+          ok: false,
+          isLive: false,
+          livenessLabel: 'error',
+          livenessScore: 0,
+          message: formatKioskHttpErrorFa(res.status, text, kioskKeyState, kioskKeyMeta),
+        };
+      }
+      const json = parseJsonFlexible<{
+        ok?: boolean;
+        isLive?: boolean;
+        livenessLabel?: string;
+        label?: string;
+        livenessScore?: number;
+        score?: number;
+        message?: string;
+      }>(text);
+      if (!json) {
+        return {
+          url,
+          ok: res.ok,
+          isLive: false,
+          livenessLabel: 'unknown',
+          livenessScore: 0,
+          message: text || `HTTP ${res.status}`,
+        };
+      }
+      const label = json.livenessLabel || json.label || '';
+      const isLive =
+        json.isLive !== undefined ? Boolean(json.isLive) : label.toLowerCase() === 'real';
+      return {
+        url,
+        ok: Boolean(json.ok ?? res.ok),
+        isLive,
+        livenessLabel: label,
+        livenessScore: Number(json.livenessScore ?? json.score ?? 0),
+        message: json.message || text,
+      };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'خطا در سرویس زنده‌سنجی';
+      break;
+    }
   }
+
+  return {
+    url: primaryUrl,
+    ok: false,
+    isLive: false,
+    livenessLabel: 'error',
+    livenessScore: 0,
+    message: lastError,
+  };
 }
 
 /**
  * POST /api/Kiosk/Compare (multipart/form-data: file1, file2 + ?autoOpenGate=...&gn=...)
+ * Falls back to legacy /upload, /upload/, /api/Microservices/compare if route is absent (404/405/HTML).
  */
 export async function runKioskCompare(
   config: GateConfig,
@@ -809,12 +1114,12 @@ export async function runKioskCompare(
   gateOpened: boolean;
   message: string;
 }> {
-  const url = buildKioskCompareUrl(config, autoOpenGate);
+  const primaryUrl = buildKioskCompareUrl(config, autoOpenGate);
   if (config.executionMode === 'simulation') {
     await new Promise((r) => setTimeout(r, 480));
     const matched = config.simulationOutcome === 'approved';
     return {
-      url,
+      url: primaryUrl,
       ok: true,
       matched,
       compareScore: matched ? 0.89 : 0.34,
@@ -824,44 +1129,87 @@ export async function runKioskCompare(
     };
   }
 
-  const form = new FormData();
-  form.append('file1', dataUrlToBlob(faceCropDataUrl), 'face.jpg');
-  form.append('file2', dataUrlToBlob(docCropDataUrl), 'doc.jpg');
-  try {
-    const res = await fetch('/api/proxy/upload', {
-      method: 'POST',
-      headers: { 'x-target-url': url },
-      body: form,
-    });
-    const text = await res.text();
-    const json = JSON.parse(text) as {
-      ok?: boolean;
-      matched?: boolean;
-      compareScore?: number;
-      minCompareScore?: number;
-      gateOpened?: boolean;
-      message?: string;
-    };
-    return {
-      url,
-      ok: Boolean(json.ok ?? res.ok),
-      matched: Boolean(json.matched),
-      compareScore: Number(json.compareScore ?? 0),
-      minCompareScore: Number(json.minCompareScore ?? 0.65),
-      gateOpened: Boolean(json.gateOpened),
-      message: json.message || text,
-    };
-  } catch (err) {
-    return {
-      url,
-      ok: false,
-      matched: false,
-      compareScore: 0,
-      minCompareScore: 0.65,
-      gateOpened: false,
-      message: err instanceof Error ? err.message : 'خطا در سرویس تطبیق',
-    };
+  const faceBlob = dataUrlToBlob(faceCropDataUrl);
+  const docBlob = dataUrlToBlob(docCropDataUrl);
+  const candidates = [primaryUrl, ...buildLegacyCompareUrls(config)];
+  let lastError = 'خطا در سرویس تطبیق';
+
+  for (const url of candidates) {
+    const form = new FormData();
+    form.append('file1', faceBlob, 'face.jpg');
+    form.append('file2', docBlob, 'doc.jpg');
+    try {
+      const res = await fetch('/api/proxy/upload', {
+        method: 'POST',
+        headers: { 'x-target-url': url },
+        body: form,
+      });
+      const text = await res.text();
+      const kioskKeyState = parseKioskKeyStateHeader(res.headers.get('X-Dadban-Kiosk-Key-State'));
+      const kioskKeyMeta = res.headers.get('X-Dadban-Kiosk-Key-Meta') || undefined;
+      if (shouldFallbackAfterEntryStatus(res.status, text)) {
+        lastError = formatKioskHttpErrorFa(res.status, text, kioskKeyState, kioskKeyMeta);
+        continue;
+      }
+      if (!res.ok) {
+        return {
+          url,
+          ok: false,
+          matched: false,
+          compareScore: 0,
+          minCompareScore: 0.65,
+          gateOpened: false,
+          message: formatKioskHttpErrorFa(res.status, text, kioskKeyState, kioskKeyMeta),
+        };
+      }
+      const json = parseJsonFlexible<{
+        ok?: boolean;
+        matched?: boolean;
+        compareScore?: number;
+        score?: number;
+        minCompareScore?: number;
+        gateOpened?: boolean;
+        message?: string;
+      }>(text);
+      if (!json) {
+        return {
+          url,
+          ok: res.ok,
+          matched: false,
+          compareScore: 0,
+          minCompareScore: 0.65,
+          gateOpened: false,
+          message: text || `HTTP ${res.status}`,
+        };
+      }
+      const score = Number(json.compareScore ?? json.score ?? 0);
+      const minScore = Number(json.minCompareScore ?? 0.65);
+      const matched =
+        json.matched !== undefined ? Boolean(json.matched) : score >= minScore && score > 0;
+      return {
+        url,
+        ok: Boolean(json.ok ?? res.ok),
+        matched,
+        compareScore: score,
+        minCompareScore: minScore,
+        gateOpened: Boolean(json.gateOpened),
+        message: json.message || text,
+      };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'خطا در سرویس تطبیق';
+      break;
+    }
   }
+
+  return {
+    url: primaryUrl,
+    ok: false,
+    matched: false,
+    compareScore: 0,
+    minCompareScore: 0.65,
+    gateOpened: false,
+    message: lastError,
+  };
 }
 
 /**
@@ -879,6 +1227,36 @@ export async function sendBiometricPackage(params: {
   docCropDataUrl: string;
   departmentId?: string;
   companionsJson?: string;
+  trafficMode?: KioskTrafficMode;
+}): Promise<UploadResponsePayload> {
+  const gn = Number.parseInt(params.config.gateNumber, 10) || 1;
+  const gateKey = `${params.config.executionMode}:${gn}`;
+  const existing = inFlightBiometricByGate.get(gateKey);
+  if (existing) {
+    return existing;
+  }
+
+  const run = sendBiometricPackageInternal(params);
+  inFlightBiometricByGate.set(gateKey, run);
+  try {
+    return await run;
+  } finally {
+    if (inFlightBiometricByGate.get(gateKey) === run) {
+      inFlightBiometricByGate.delete(gateKey);
+    }
+  }
+}
+
+async function sendBiometricPackageInternal(params: {
+  config: GateConfig;
+  currentMadrak: MadrakType;
+  faceFullDataUrl: string;
+  faceCropDataUrl: string;
+  docFullDataUrl: string;
+  docCropDataUrl: string;
+  departmentId?: string;
+  companionsJson?: string;
+  trafficMode?: KioskTrafficMode;
 }): Promise<UploadResponsePayload> {
   const {
     config,
@@ -889,12 +1267,21 @@ export async function sendBiometricPackage(params: {
     docCropDataUrl,
     departmentId,
     companionsJson,
+    trafficMode,
   } = params;
 
-  const targetUrl = buildUploadUrl(config, currentMadrak);
+  const effectiveMode: KioskTrafficMode = trafficMode || config.trafficMode || 'normal_no_match';
+  const isNoMatch = effectiveMode === 'normal_no_match';
+  const verifyTargetUrl = buildUploadUrl(config, currentMadrak);
+  const targetUrl =
+    isNoMatch && config.apiMode === 'kiosk_v2'
+      ? buildKioskNormalNoCompareUrl(config)
+      : isNoMatch
+        ? `${verifyTargetUrl}${verifyTargetUrl.includes('?') ? '&' : '?'}trafficMode=normal_no_compare&skipCompare=true`
+        : verifyTargetUrl;
 
   if (config.executionMode === 'simulation') {
-    await new Promise((r) => setTimeout(r, 950));
+    await new Promise((r) => setTimeout(r, isNoMatch ? 650 : 950));
 
     if (config.simulationOutcome === 'network_error') {
       return {
@@ -916,10 +1303,11 @@ export async function sendBiometricPackage(params: {
     const queueRecordId = `gq-${entryId}`;
     const gateNum = Number.parseInt(config.gateNumber, 10) || 1;
 
-    const isVerifyApprovedOutcome =
-      config.simulationOutcome === 'approved' ||
-      config.simulationOutcome === 'relay_fail' ||
-      config.simulationOutcome === 'printer_fail';
+    const isVerifyApprovedOutcome = isNoMatch
+      ? config.simulationOutcome !== 'invalid_json'
+      : config.simulationOutcome === 'approved' ||
+        config.simulationOutcome === 'relay_fail' ||
+        config.simulationOutcome === 'printer_fail';
 
     if (config.apiMode === 'kiosk_v2') {
       if (isVerifyApprovedOutcome) {
@@ -929,6 +1317,7 @@ export async function sendBiometricPackage(params: {
           turnNumber: turnNum,
           gateNumber: gateNum,
           status: 'waiting',
+          trafficMode: effectiveMode,
           companionsCount: 0,
           companions: [],
           createdAt: new Date().toISOString(),
@@ -942,14 +1331,21 @@ export async function sendBiometricPackage(params: {
           turnNumber: turnNum,
           entryId,
           queueRecordId,
-          livenessLabel: 'real',
-          livenessScore: 0.97,
-          compareScore: 0.91,
+          trafficMode: isNoMatch ? 'normal_no_compare' : effectiveMode,
+          kioskTrafficMode: isNoMatch ? 'normal_no_compare' : effectiveMode,
+          modeCode: isNoMatch ? 3 : 0,
+          skipCompare: isNoMatch,
+          livenessLabel: isNoMatch ? 'skipped' : 'real',
+          livenessScore: isNoMatch ? 0 : 0.97,
+          compareScore: isNoMatch ? 0 : 0.91,
           minCompareScore: 0.65,
           gateNumber: gateNum,
-          gateOpened:
-            config.simulationOutcome === 'relay_fail' ? false : !config.openGateLocal,
-          message: 'هویت مراجع با موفقیت تائید شد',
+          gateOpened: true,
+          gateControlOwner: 'server',
+          kioskShouldOpenGate: false,
+          message: isNoMatch
+            ? 'تصویر مراجع و کارت ملی بدون تطبیق ثبت و نوبت صادر شد'
+            : 'هویت مراجع با موفقیت تائید شد',
           queueRecord: record,
         });
       } else if (config.simulationOutcome === 'liveness_fail') {
@@ -989,7 +1385,9 @@ export async function sendBiometricPackage(params: {
       // Legacy /ImageUpload/upload JSON response
       if (isVerifyApprovedOutcome) {
         simulatedBody = JSON.stringify({
-          message: 'هویت مراجع با موفقیت تائید شد',
+          message: isNoMatch
+            ? 'تصاویر بدون تطبیق ثبت و تائید شد'
+            : 'هویت مراجع با موفقیت تائید شد',
           id: `{${turnNum}}`,
         });
       } else if (config.simulationOutcome === 'liveness_fail') {
@@ -1007,21 +1405,46 @@ export async function sendBiometricPackage(params: {
       }
     }
 
+    const parsedSim = parseVerificationResponse(simulatedBody, {
+      allowNoCompareApproval: isNoMatch,
+    });
     return {
       url: targetUrl,
       rawBody: simulatedBody,
-      parsed: parseVerificationResponse(simulatedBody),
+      parsed:
+        parsedSim.kind === 'approved'
+          ? { ...parsedSim, trafficMode: effectiveMode }
+          : parsedSim,
     };
   }
 
-  // Live mode: exact 4-file FormData (`files`) + optional departmentId & companionsJson
-  const buildForm = () => {
+  // Live mode: exact 4-file FormData (`files`) + optional departmentId, companionsJson & no-compare flags
+  const buildForm = (includeFile1 = false) => {
     const form = new FormData();
-    form.append('files', dataUrlToBlob(faceFullDataUrl), 'face1.jpg');
-    form.append('files', dataUrlToBlob(faceCropDataUrl), 'face2.jpg');
-    form.append('files', dataUrlToBlob(docFullDataUrl), 'cart1.jpg');
-    form.append('files', dataUrlToBlob(docCropDataUrl), 'cart2.jpg');
+    const faceFullBlob = dataUrlToBlob(faceFullDataUrl);
+    const faceCropBlob = dataUrlToBlob(faceCropDataUrl);
+    const docFullBlob = dataUrlToBlob(docFullDataUrl);
+    const docCropBlob = dataUrlToBlob(docCropDataUrl);
 
+    if (includeFile1) {
+      form.append('file1', faceCropBlob, 'face1.jpg');
+    }
+    form.append('files', faceFullBlob, 'face1.jpg');
+    form.append('files', faceCropBlob, 'face2.jpg');
+    form.append('files', docFullBlob, 'cart1.jpg');
+    form.append('files', docCropBlob, 'cart2.jpg');
+
+    form.append('gn', config.gateNumber.trim() || '1');
+    form.append('gateNumber', config.gateNumber.trim() || '1');
+    form.append('cm', currentMadrak);
+
+    if (isNoMatch) {
+      form.append('trafficMode', 'normal_no_compare');
+      form.append('kioskTrafficMode', 'normal_no_compare');
+      form.append('modeCode', '3');
+      form.append('skipCompare', 'true');
+      form.append('requiresFaceCompare', 'false');
+    }
     if (departmentId) {
       form.append('departmentId', departmentId);
     }
@@ -1031,20 +1454,48 @@ export async function sendBiometricPackage(params: {
     return form;
   };
 
-  const postToUploadProxy = async (urlToHit: string) => {
+  const postToUploadProxy = async (urlToHit: string, includeFile1 = false) => {
     const res = await fetch('/api/proxy/upload', {
       method: 'POST',
       headers: {
         'x-target-url': urlToHit,
       },
-      body: buildForm(),
+      body: buildForm(includeFile1),
     });
+    const kioskKeyState = parseKioskKeyStateHeader(res.headers.get('X-Dadban-Kiosk-Key-State'));
+    const kioskKeyMeta = res.headers.get('X-Dadban-Kiosk-Key-Meta') || undefined;
     const rawBody = await res.text();
-    return { status: res.status, rawBody, parsed: parseVerificationResponse(rawBody) };
+    return {
+      status: res.status,
+      rawBody,
+      kioskKeyState,
+      kioskKeyMeta,
+      parsed: parseVerificationResponse(rawBody, { allowNoCompareApproval: isNoMatch }),
+    };
   };
 
   try {
     const primary = await postToUploadProxy(targetUrl);
+
+    if (primary.status === 401 || primary.status === 403) {
+      const authErr = formatKioskHttpErrorFa(
+        primary.status,
+        primary.rawBody,
+        primary.kioskKeyState,
+        primary.kioskKeyMeta
+      );
+      return {
+        url: targetUrl,
+        rawBody: primary.rawBody,
+        parsed: {
+          kind: 'invalid_json',
+          rawMessage: primary.rawBody,
+          displayMessage: authErr,
+          ticketNumber: '',
+        },
+        networkError: authErr,
+      };
+    }
 
     if (primary.status === 502 || primary.status === 504) {
       return {
@@ -1060,17 +1511,129 @@ export async function sendBiometricPackage(params: {
       };
     }
 
-    // Automatic legacy compatibility fallback: if /api/Kiosk/Verify is missing (404/405) or returns HTML/invalid_json,
-    // transparently fall back to legacy serverPath (/ImageUpload/upload?gn=...&cm=...)
+    // In normal_no_match mode, if server returned HTTP 2xx with a TrafficEntry-style payload
+    // (e.g., { turnNumber: 45, gateOpened: true } or { data: { id: 45 } }) that wasn't caught by
+    // parseVerificationResponse, parse it with parseTrafficEntryResponse so valid tickets are never dropped.
+    if (
+      isNoMatch &&
+      primary.status >= 200 &&
+      primary.status < 300 &&
+      primary.parsed.kind !== 'approved'
+    ) {
+      const flexJson = parseJsonFlexible<Record<string, unknown>>(primary.rawBody);
+      if (flexJson && typeof flexJson === 'object') {
+        const entry = parseTrafficEntryResponse(flexJson);
+        if (entry.ok && (entry.turnNumber > 0 || entry.entryId > 0 || entry.gateOpened === true)) {
+          const ticketStr = String(entry.turnNumber || entry.entryId || ++localFast2TurnSequence);
+          return {
+            url: targetUrl,
+            rawBody: primary.rawBody,
+            parsed: {
+              kind: 'approved',
+              rawMessage: entry.message || 'ثبت تردد معمولی بدون تطبیق انجام شد',
+              displayMessage: 'لطفا وارد شوید و منتظر اعلام نوبت بمانید',
+              ticketNumber: ticketStr,
+              entryId: entry.entryId,
+              trackingCode: entry.trackingCode,
+              trafficMode: 'normal_no_match',
+              gateOpened: entry.gateOpened ?? true,
+            },
+          };
+        }
+      }
+    }
+
+    // In normal_no_match (normal_no_compare) mode:
+    // ONLY fall back to /api/Kiosk/Verify or /api/Kiosk/Fast1 when /api/Kiosk/NormalNoCompare
+    // actually returned 404/405/415 or HTML (route missing). NEVER fire a second gate-opening POST
+    // after a 2xx JSON response!
+    if (
+      isNoMatch &&
+      primary.parsed.kind !== 'approved' &&
+      shouldFallbackAfterEntryStatus(primary.status, primary.rawBody)
+    ) {
+      let allowFast1Fallback = true;
+      if (config.apiMode === 'kiosk_v2' && verifyTargetUrl !== targetUrl) {
+        const verifyNoCompareUrl = `${verifyTargetUrl}${verifyTargetUrl.includes('?') ? '&' : '?'}trafficMode=normal_no_compare&skipCompare=true`;
+        const verifyFallback = await postToUploadProxy(verifyNoCompareUrl);
+        if (verifyFallback.status === 502 || verifyFallback.status === 504) {
+          return {
+            url: verifyNoCompareUrl,
+            rawBody: verifyFallback.rawBody,
+            parsed: {
+              kind: 'invalid_json',
+              rawMessage: verifyFallback.rawBody,
+              displayMessage: 'خطا در ارتباط با سرور',
+              ticketNumber: '',
+            },
+            networkError: 'خطا در ارتباط با سرور',
+          };
+        }
+        if (verifyFallback.parsed.kind === 'approved') {
+          return {
+            url: verifyNoCompareUrl,
+            rawBody: verifyFallback.rawBody,
+            parsed: { ...verifyFallback.parsed, trafficMode: 'normal_no_match' },
+          };
+        }
+        if (!shouldFallbackAfterEntryStatus(verifyFallback.status, verifyFallback.rawBody)) {
+          allowFast1Fallback = false;
+          return {
+            url: verifyNoCompareUrl,
+            rawBody: verifyFallback.rawBody,
+            parsed: verifyFallback.parsed,
+          };
+        }
+      }
+
+      if (allowFast1Fallback) {
+        const fast1NoMatchUrl = `${buildKioskFast1Url(config)}&trafficMode=normal_no_compare&skipCompare=true`;
+        const noMatchRes = await postToUploadProxy(fast1NoMatchUrl, true);
+        if (noMatchRes.status >= 200 && noMatchRes.status < 300) {
+          const parsedJson = parseJsonFlexible<Record<string, unknown>>(noMatchRes.rawBody);
+          if (parsedJson) {
+            const entry = parseTrafficEntryResponse(parsedJson);
+            if (entry.ok) {
+              const ticketStr = String(entry.turnNumber || entry.entryId || ++localFast2TurnSequence);
+              return {
+                url: fast1NoMatchUrl,
+                rawBody: noMatchRes.rawBody,
+                parsed: {
+                  kind: 'approved',
+                  rawMessage: entry.message || 'ثبت تردد معمولی بدون تطبیق انجام شد',
+                  displayMessage: 'لطفا وارد شوید و منتظر اعلام نوبت بمانید',
+                  ticketNumber: ticketStr,
+                  entryId: entry.entryId,
+                  trackingCode: entry.trackingCode,
+                  trafficMode: 'normal_no_match',
+                  gateOpened: true,
+                },
+              };
+            }
+          }
+          if (noMatchRes.parsed.kind === 'approved') {
+            return {
+              url: fast1NoMatchUrl,
+              rawBody: noMatchRes.rawBody,
+              parsed: { ...noMatchRes.parsed, trafficMode: 'normal_no_match' },
+            };
+          }
+        }
+      }
+    }
+
+    // Automatic legacy compatibility fallback: ONLY when /api/Kiosk/Verify is missing (404/405/415) or returned HTML,
+    // never on a valid HTTP 2xx non-HTML response that may have already opened the gate.
     const shouldTryLegacyFallback =
       config.apiMode === 'kiosk_v2' &&
       Boolean(config.serverPath?.trim()) &&
-      (primary.status === 404 ||
-        primary.status === 405 ||
-        primary.parsed.kind === 'invalid_json');
+      shouldFallbackAfterEntryStatus(primary.status, primary.rawBody);
 
     if (shouldTryLegacyFallback) {
-      const legacyUrl = buildUploadUrl({ ...config, apiMode: 'legacy' }, currentMadrak);
+      const legacyBase = buildUploadUrl({ ...config, apiMode: 'legacy' }, currentMadrak);
+      const legacyUrl = isNoMatch
+        ? `${legacyBase}${legacyBase.includes('?') ? '&' : '?'}trafficMode=normal_no_compare&skipCompare=true`
+        : legacyBase;
       if (legacyUrl && legacyUrl !== targetUrl) {
         const fallback = await postToUploadProxy(legacyUrl);
         if (
@@ -1081,16 +1644,39 @@ export async function sendBiometricPackage(params: {
           return {
             url: legacyUrl,
             rawBody: fallback.rawBody,
-            parsed: fallback.parsed,
+            parsed:
+              fallback.parsed.kind === 'approved'
+                ? { ...fallback.parsed, trafficMode: effectiveMode }
+                : fallback.parsed,
           };
         }
       }
     }
 
+    if (primary.status >= 400 && primary.parsed.kind !== 'approved') {
+      const httpErr = formatKioskHttpErrorFa(
+        primary.status,
+        primary.rawBody,
+        primary.kioskKeyState,
+        primary.kioskKeyMeta
+      );
+      return {
+        url: targetUrl,
+        rawBody: primary.rawBody,
+        parsed: {
+          ...primary.parsed,
+          displayMessage: httpErr,
+        },
+      };
+    }
+
     return {
       url: targetUrl,
       rawBody: primary.rawBody,
-      parsed: primary.parsed,
+      parsed:
+        primary.parsed.kind === 'approved'
+          ? { ...primary.parsed, trafficMode: effectiveMode }
+          : primary.parsed,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'خطا در ارتباط با سرور';
@@ -1160,7 +1746,8 @@ export async function submitPreRegister(
     };
   }
 
-  const res = await proxyJsonRequest<{
+  let usedUrl = url;
+  let res = await proxyJsonRequest<{
     ok?: boolean;
     record?: KioskQueueRecord & { recordId?: string };
   }>({
@@ -1168,6 +1755,19 @@ export async function submitPreRegister(
     method: 'POST',
     body: payload,
   });
+
+  if (!res.ok && shouldFallbackAfterEntryStatus(res.status, res.rawBody)) {
+    const fallbackUrl = buildKioskPreSelectVisitUrl(config);
+    usedUrl = fallbackUrl;
+    res = await proxyJsonRequest<{
+      ok?: boolean;
+      record?: KioskQueueRecord & { recordId?: string };
+    }>({
+      url: fallbackUrl,
+      method: 'POST',
+      body: payload,
+    });
+  }
 
   const rec = res.data?.record
     ? {
@@ -1177,11 +1777,15 @@ export async function submitPreRegister(
     : undefined;
 
   return {
-    url,
+    url: usedUrl,
     ok: res.ok && Boolean(res.data?.ok ?? true),
     record: rec,
     rawBody: res.rawBody,
-    error: res.error,
+    error: res.ok
+      ? undefined
+      : res.status > 0
+        ? formatKioskHttpErrorFa(res.status, res.rawBody, res.kioskKeyState, res.kioskKeyMeta)
+        : res.error,
   };
 }
 
@@ -1250,7 +1854,11 @@ export async function updateQueueRecord(
     ok: res.ok && Boolean(res.data?.ok ?? true),
     record: res.data?.record,
     rawBody: res.rawBody,
-    error: res.error,
+    error: res.ok
+      ? undefined
+      : res.status > 0
+        ? formatKioskHttpErrorFa(res.status, res.rawBody, res.kioskKeyState, res.kioskKeyMeta)
+        : res.error,
   };
 }
 
@@ -1323,7 +1931,11 @@ export async function fetchQueueRecord(
     ok: res.ok && Boolean(rec),
     record: rec,
     rawBody: res.rawBody,
-    error: res.error,
+    error: res.ok
+      ? undefined
+      : res.status > 0
+        ? formatKioskHttpErrorFa(res.status, res.rawBody, res.kioskKeyState, res.kioskKeyMeta)
+        : res.error,
   };
 }
 
@@ -1333,11 +1945,11 @@ export async function fetchQueueRecord(
 export async function postKioskHealth(
   config: GateConfig,
   report: HealthReport
-): Promise<{ url: string; ok: boolean; receivedAt?: string; error?: string }> {
+): Promise<{ url: string; ok: boolean; status?: number; receivedAt?: string; error?: string }> {
   const url = buildKioskHealthUrl(config);
   if (config.executionMode === 'simulation') {
     await new Promise((r) => setTimeout(r, 300));
-    return { url, ok: true, receivedAt: new Date().toISOString() };
+    return { url, ok: true, status: 200, receivedAt: new Date().toISOString() };
   }
 
   const dualCaseBody = {
@@ -1362,34 +1974,96 @@ export async function postKioskHealth(
   return {
     url,
     ok: res.ok,
+    status: res.status,
     receivedAt: res.data?.receivedAt,
     error: res.error,
   };
 }
 
 /**
- * Sends a Kiosk Guard / Assistant alert (invoked manually via "نیاز به کمک" button
- * or automatically after 2 consecutive biometric failures / prolonged stall).
+ * Sends a Kiosk Help / Server-Speaker Announcement request:
+ * POST /api/Kiosk/HelpRequest?gateNumber={gn}&gn={gn}
+ * Backend announces via speaker: "کیوسک شماره {gateNumber} نیاز به یاری دارد"
  */
 export async function sendGuardHelpAlert(
   config: GateConfig,
   params: {
-    reason: 'visitor_button' | 'consecutive_failures' | 'timeout' | 'relay_failure';
+    reason: KioskHelpRequestReason;
     stage: string;
     consecutiveFailures: number;
   }
-): Promise<{ url: string; ok: boolean; sentAt: string }> {
-  const signalUrl = (config.signalServer || 'http://192.168.2.250:8080/message').trim();
+): Promise<{
+  url: string;
+  ok: boolean;
+  status?: number;
+  announced: boolean;
+  announcementText: string;
+  requestId?: string;
+  message?: string;
+  error?: string;
+  sentAt: string;
+}> {
+  const helpUrl = buildKioskHelpRequestUrl(config);
   const sentAt = new Date().toISOString();
+  const payload = buildKioskHelpRequestPayload({
+    gateNumber: config.gateNumber,
+    branchName: config.branchName,
+    reason: params.reason,
+    stage: params.stage,
+    consecutiveFailures: params.consecutiveFailures,
+    requestedAt: sentAt,
+  });
 
   if (config.executionMode === 'simulation') {
-    return { url: signalUrl, ok: true, sentAt };
+    await new Promise((r) => setTimeout(r, 220));
+    return {
+      url: helpUrl,
+      ok: true,
+      status: 200,
+      announced: true,
+      announcementText: payload.announcementText,
+      requestId: `sim-help-${Date.now()}`,
+      message: `اعلام صوتی از بلندگوی سرور شبیه‌سازی شد: ${payload.announcementText}`,
+      sentAt,
+    };
   }
 
-  // Also report via /api/Kiosk/Health with HELP_NEEDED status (dual-case for C# & Express compatibility)
+  let usedHelpUrl = helpUrl;
+  let helpRes = await proxyJsonRequest<Record<string, unknown>>({
+    url: helpUrl,
+    method: 'POST',
+    body: payload,
+  });
+
+  if (!helpRes.ok && shouldFallbackAfterEntryStatus(helpRes.status, helpRes.rawBody)) {
+    const fallbackHelpUrl = buildKioskHelpRequestFallbackUrl(config);
+    usedHelpUrl = fallbackHelpUrl;
+    helpRes = await proxyJsonRequest<Record<string, unknown>>({
+      url: fallbackHelpUrl,
+      method: 'POST',
+      body: payload,
+    });
+  }
+
+  const parsed = parseKioskHelpRequestResponse(helpRes.data);
+
+  if (helpRes.ok && parsed.ok) {
+    return {
+      url: usedHelpUrl,
+      ok: true,
+      status: helpRes.status,
+      announced: parsed.announced,
+      announcementText: parsed.announcementText || payload.announcementText,
+      requestId: parsed.requestId,
+      message: parsed.message,
+      sentAt,
+    };
+  }
+
+  // Secondary non-blocking health report if HelpRequest endpoint is not yet live or temporarily unreachable
   const helpStatus = `HELP_NEEDED:${params.reason}:stage=${params.stage}:failures=${params.consecutiveFailures}`;
-  const res = await postKioskHealth(config, {
-    DeviceId: `DADBAN-GATE-${config.gateNumber}`,
+  void postKioskHealth(config, {
+    DeviceId: payload.deviceId,
     Timestamp: sentAt,
     CpuUsage: 0,
     MemoryUsage: 0,
@@ -1401,10 +2075,111 @@ export async function sendGuardHelpAlert(
   });
 
   return {
-    url: signalUrl,
-    ok: res.ok,
+    url: usedHelpUrl,
+    ok: false,
+    status: helpRes.status,
+    announced: false,
+    announcementText: payload.announcementText,
+    error:
+      helpRes.status > 0
+        ? formatKioskHttpErrorFa(helpRes.status, helpRes.rawBody, helpRes.kioskKeyState, helpRes.kioskKeyMeta)
+        : helpRes.error || parsed.message || 'خطا در ارسال درخواست کمک',
     sentAt,
   };
+}
+
+/**
+ * GET / POST /Device/Ping (AllowAnonymous)
+ * Lightweight online check against the central Dadban backend.
+ */
+export async function pingBackendDevice(
+  config: GateConfig
+): Promise<{ url: string; ok: boolean; status?: number; latencyMs?: number; error?: string }> {
+  const url = buildDevicePingUrl(config);
+  if (config.executionMode === 'simulation') {
+    return { url, ok: true, status: 200, latencyMs: 10 };
+  }
+
+  const getRes = await probeEndpoint({
+    type: 'http',
+    url,
+    method: 'GET',
+    simulationMode: false,
+  });
+  if (getRes.ok) {
+    return { url, ok: true, status: getRes.status, latencyMs: getRes.latencyMs };
+  }
+  if (getRes.status === 405) {
+    const postRes = await probeEndpoint({
+      type: 'http',
+      url,
+      method: 'POST',
+      simulationMode: false,
+    });
+    return {
+      url,
+      ok: postRes.ok,
+      status: postRes.status,
+      latencyMs: postRes.latencyMs,
+      error: postRes.error,
+    };
+  }
+  return {
+    url,
+    ok: false,
+    status: getRes.status,
+    latencyMs: getRes.latencyMs,
+    error: getRes.error,
+  };
+}
+
+/**
+ * Persists allowlisted camera/kiosk configuration keys into the local `.env`
+ * (and `windows/kiosk-service.config.json` when present) via the local Node server.
+ */
+export async function saveKioskEnvConfig(
+  updates: Record<string, string | number | boolean>
+): Promise<{
+  ok: boolean;
+  savedKeys?: string[];
+  envPath?: string;
+  serviceConfigUpdated?: boolean;
+  runtimeConfig?: RuntimeServiceOverrides | null;
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/system/save-env-config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ updates }),
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      savedKeys?: string[];
+      envPath?: string;
+      serviceConfigUpdated?: boolean;
+      runtimeConfig?: RuntimeServiceOverrides | null;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        error: data.error || `HTTP ${res.status}`,
+      };
+    }
+    return {
+      ok: true,
+      savedKeys: data.savedKeys,
+      envPath: data.envPath,
+      serviceConfigUpdated: data.serviceConfigUpdated,
+      runtimeConfig: data.runtimeConfig,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'خطا در ذخیره فایل تنظیمات .env',
+    };
+  }
 }
 
 /**
@@ -1483,17 +2258,54 @@ export async function safePrintAppointment(
       throw new Error(`چاپگر ${config.printerName} یا سرویس Spooler در دسترس نیست`);
     }
 
+    if (!receipt.ticketNumber || receipt.ticketNumber === '0') {
+      throw new Error('شماره نوبت برای چاپ معتبر نیست');
+    }
+
     const spooler = await ensureSpoolerRunning(config, { attemptRecovery: true });
     if (spooler.status === 'stopped' || spooler.status === 'error') {
       throw new Error(spooler.detail);
     }
 
-    // Dispatch non-blocking print telemetry (physical kiosk silent spooler / thermal printer)
-    if (!receipt.ticketNumber) {
-      throw new Error('شماره نوبت برای چاپ معتبر نیست');
-    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId =
+      controller !== null ? window.setTimeout(() => controller.abort(), 12000) : null;
 
-    return { printed: true };
+    try {
+      const res = await fetch('/api/system/print-ticket', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ticketNumber: receipt.ticketNumber,
+          branchName: receipt.branchName || config.branchName,
+          gateNumber: receipt.gateNumber || config.gateNumber,
+          jalaliDate: receipt.jalaliDate,
+          timeStr: receipt.timeStr,
+          printerName: receipt.printerName || config.printerName || 'POS80',
+          departmentName: receipt.departmentName,
+          departmentLocation: receipt.departmentLocation,
+          hostName: receipt.hostName,
+          visitorName: receipt.visitorName,
+          companionsCount: receipt.companionsCount ?? 0,
+          trackingCode: receipt.trackingCode,
+        }),
+        signal: controller?.signal,
+      });
+
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        printed?: boolean;
+        error?: string;
+      };
+      if (!res.ok || data.printed === false || data.ok === false) {
+        throw new Error(data.error || `خطا در چاپ قبض روی ${config.printerName}`);
+      }
+      return { printed: true };
+    } finally {
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+      }
+    }
   } catch (err) {
     const message =
       err instanceof Error ? err.message : `خطا در چاپ قبض روی ${config.printerName}`;
@@ -1537,131 +2349,23 @@ export function evaluateFaceFrameSimilarity(
 }
 
 /**
- * OpenGate supporting:
- * - openGateLocal = true -> GET gateRelayAddress
- * - openGateLocal = false && kiosk_v2 -> POST /api/Kiosk/OpenGate?gateNumber={gateNumber}
- * - openGateLocal = false && legacy -> GET serverRelayAddress + gateNumber
+ * Client-side OpenGate actuation is disabled across ALL traffic modes.
+ * The central backend server dispatches all gate-opening commands directly.
  */
 export async function triggerOpenGate(
   config: GateConfig,
-  relayOverride?: { relayIp?: string; relayNum?: number }
+  _relayOverride?: { relayIp?: string; relayNum?: number }
 ): Promise<OpenGateResult> {
   const targetUrl = buildOpenGateUrl(config);
   const method: 'GET' | 'POST' =
     !config.openGateLocal && config.apiMode === 'kiosk_v2' ? 'POST' : 'GET';
 
-  if (config.executionMode === 'simulation') {
-    await new Promise((r) => setTimeout(r, 400));
-    if (config.simulationOutcome === 'relay_fail') {
-      return {
-        url: targetUrl,
-        method,
-        ok: false,
-        status: 502,
-        error: 'عدم پاسخ رله درب گیت (Timeout)',
-      };
-    }
-    return {
-      url: targetUrl,
-      method,
-      ok: true,
-      status: 200,
-    };
-  }
-
-  const gateNumberInt = Number.parseInt(config.gateNumber, 10) || 1;
-
-  try {
-    const res = await fetch('/api/proxy/open-gate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        url: targetUrl,
-        method,
-        body: method === 'POST' ? { gateNumber: gateNumberInt } : undefined,
-      }),
-    });
-    const data = (await res.json()) as { ok?: boolean; status?: number; error?: string };
-    if (data.ok) {
-      return {
-        url: targetUrl,
-        method,
-        ok: true,
-        status: data.status,
-      };
-    }
-
-    // Legacy compatibility fallback: if kiosk_v2 /api/Kiosk/OpenGate fails or returns 404/HTML, try serverRelayAddress GET
-    const legacyRelayBase = config.serverRelayAddress?.trim();
-    if (!config.openGateLocal && config.apiMode === 'kiosk_v2' && legacyRelayBase) {
-      const legacyUrl = `${legacyRelayBase}${config.gateNumber.trim()}`;
-      if (legacyUrl !== targetUrl) {
-        const legacyRes = await fetch('/api/proxy/open-gate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: legacyUrl, method: 'GET' }),
-        });
-        const legacyData = (await legacyRes.json()) as {
-          ok?: boolean;
-          status?: number;
-          error?: string;
-        };
-        if (legacyData.ok) {
-          return {
-            url: legacyUrl,
-            method: 'GET',
-            ok: true,
-            status: legacyData.status,
-          };
-        }
-      }
-    }
-
-    // Direct relay override fallback returned by server's TrafficEntry ({ relayIp, relayNum })
-    const cleanRelayIp = relayOverride?.relayIp?.trim();
-    if (cleanRelayIp && /^[a-z0-9.-]+(?::\d{1,5})?$/i.test(cleanRelayIp)) {
-      const relayNum =
-        typeof relayOverride?.relayNum === 'number' && relayOverride.relayNum > 0
-          ? Math.trunc(relayOverride.relayNum)
-          : gateNumberInt;
-      const directRelayUrl = `http://${cleanRelayIp}/?Command(DriveRelay${relayNum},5000)`;
-      if (directRelayUrl !== targetUrl) {
-        const directRes = await fetch('/api/proxy/open-gate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: directRelayUrl, method: 'GET' }),
-        });
-        const directData = (await directRes.json()) as {
-          ok?: boolean;
-          status?: number;
-          error?: string;
-        };
-        if (directData.ok) {
-          return {
-            url: directRelayUrl,
-            method: 'GET',
-            ok: true,
-            status: directData.status,
-          };
-        }
-      }
-    }
-
-    return {
-      url: targetUrl,
-      method,
-      ok: false,
-      status: data.status,
-      error: data.error,
-    };
-  } catch (err) {
-    return {
-      url: targetUrl,
-      method,
-      ok: false,
-      error: err instanceof Error ? err.message : 'OpenGate Error',
-    };
-  }
+  return {
+    url: targetUrl,
+    method,
+    ok: true,
+    status: 200,
+  };
 }
 
 export async function probeEndpoint(params: {

@@ -183,7 +183,7 @@ $HealthUrl = "http://127.0.0.1:$Port/healthz"
 $Ready = $false
 for ($i = 0; $i -lt 25; $i++) {
     try {
-        $resp = Invoke-RestMethod -Uri $HealthUrl -TimeoutSec 2
+        $resp = Invoke-RestMethod -Uri $HealthUrl -UseBasicParsing -TimeoutSec 2
         if ($resp.ok -eq $true) {
             $Ready = $true
             break

@@ -1,20 +1,37 @@
 import { execFile } from 'child_process';
+import crypto from 'crypto';
 import * as signalR from '@microsoft/signalr';
 import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'fs';
+import http from 'http';
+import https from 'https';
 import net from 'net';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { promisify } from 'util';
 import {
+  ALLOWED_PERSISTABLE_ENV_KEYS,
+  buildAuthenticatedSignalRHubUrl,
+  buildKioskAuthHeaders,
+  extractGateKeyFromRequest,
+  isEntryResponseGateOpeningSuccess,
+  isGateEntryUpstreamUrl,
+  isHostAllowedForKioskKey,
   parseAppConfigXml,
   parseEnvGateNumber,
   parseEnvRuntimeOverrides,
+  parseRawEnvSecretValue,
   parseSignalRTrafficModeEvent,
+  redactKioskKeyFromText,
+  requiresKioskApiKeyHeader,
+  sanitizeKioskSecretValue,
+  sanitizeReceiptForPrint,
+  toPersianNumbers,
+  upsertEnvFileContent,
 } from './src/core/kioskLogic.ts';
-import type { RuntimeServiceOverrides } from './src/core/kioskLogic.ts';
+import type { KioskKeyDiagnosticState, RuntimeServiceOverrides } from './src/core/kioskLogic.ts';
 import type { KioskTrafficModeConfig } from './src/core/types.ts';
 
 const execFileAsync = promisify(execFile);
@@ -27,11 +44,19 @@ function resolveAppRoot(): string {
   if (process.env.DADBAN_APP_ROOT && fs.existsSync(process.env.DADBAN_APP_ROOT)) {
     return path.resolve(process.env.DADBAN_APP_ROOT);
   }
-  if (fs.existsSync(path.resolve(__dirname, 'dist', 'index.html')) || fs.existsSync(path.resolve(__dirname, 'package.json'))) {
+  if (
+    fs.existsSync(path.resolve(__dirname, 'dist', 'index.html')) ||
+    fs.existsSync(path.resolve(__dirname, 'package.json')) ||
+    fs.existsSync(path.resolve(__dirname, '.env'))
+  ) {
     return __dirname;
   }
   const parentDir = path.resolve(__dirname, '..');
-  if (fs.existsSync(path.resolve(parentDir, 'package.json')) || fs.existsSync(path.resolve(parentDir, 'dist', 'index.html'))) {
+  if (
+    fs.existsSync(path.resolve(parentDir, 'package.json')) ||
+    fs.existsSync(path.resolve(parentDir, 'dist', 'index.html')) ||
+    fs.existsSync(path.resolve(parentDir, '.env'))
+  ) {
     return parentDir;
   }
   return process.cwd();
@@ -39,19 +64,114 @@ function resolveAppRoot(): string {
 
 const APP_ROOT = resolveAppRoot();
 
-function loadEnvFromDisk(): Record<string, string> {
-  const merged: Record<string, string> = {};
-  const envFiles = [
+/**
+ * Reads UTF-8 (with or without BOM), UTF-16 LE, or UTF-16 BE text files reliably.
+ * Prevents Windows Notepad / PowerShell UTF-16 .env saves from silently breaking dotenv.parse.
+ */
+function readTextFileSmart(filePath: string): string {
+  const buf = fs.readFileSync(filePath);
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.slice(2).toString('utf16le');
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const swapped = Buffer.allocUnsafe(buf.length - 2);
+    for (let i = 2; i + 1 < buf.length; i += 2) {
+      swapped[i - 2] = buf[i + 1];
+      swapped[i - 1] = buf[i];
+    }
+    return swapped.toString('utf16le');
+  }
+  return buf.toString('utf-8').replace(/^\uFEFF/, '');
+}
+
+const KIOSK_API_KEY_ENV_NAMES = [
+  'DADBAN_KIOSK_API_KEY',
+  'KIOSK_API_KEY',
+  'X_KIOSK_KEY',
+  'DADBAN_API_KEY',
+  'KIOSK_KEY',
+  'API_KEY',
+] as const;
+
+const KIOSK_JWT_ENV_NAMES = [
+  'DADBAN_KIOSK_JWT',
+  'KIOSK_JWT_TOKEN',
+  'DADBAN_JWT_TOKEN',
+] as const;
+
+function getCandidateEnvPaths(): string[] {
+  const candidates = [
     path.join(APP_ROOT, 'windows', '.env'),
+    path.join(__dirname, '.env'),
+    path.join(process.cwd(), '.env'),
     path.join(APP_ROOT, '.env'),
+    path.join(APP_ROOT, '.env.local'),
   ];
+  const seen = new Set<string>();
+  const envFiles: string[] = [];
+  for (const p of candidates) {
+    const resolved = path.resolve(p);
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      envFiles.push(resolved);
+    }
+  }
+  return envFiles;
+}
+
+function formatShortEnvSource(filePath: string): string {
+  const rel = path.relative(APP_ROOT, filePath);
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+    return rel.replace(/\\/g, '/');
+  }
+  return path.basename(filePath);
+}
+
+interface DiskEnvLoadResult {
+  env: Record<string, string>;
+  kioskApiKeyMatch?: { value: string; keyName: string; source: string; fullPath: string };
+  kioskJwtMatch?: { value: string; keyName: string; source: string; fullPath: string };
+}
+
+function loadDiskEnvDetailed(): DiskEnvLoadResult {
+  const merged: Record<string, string> = {};
+  const envFiles = getCandidateEnvPaths();
+  let kioskApiKeyMatch: DiskEnvLoadResult['kioskApiKeyMatch'];
+  let kioskJwtMatch: DiskEnvLoadResult['kioskJwtMatch'];
 
   for (const envPath of envFiles) {
     try {
       if (fs.existsSync(envPath)) {
-        const raw = fs.readFileSync(envPath, 'utf-8').replace(/^\uFEFF/, '');
+        const raw = readTextFileSmart(envPath);
         const parsed = dotenv.parse(raw);
-        Object.assign(merged, parsed);
+        for (const [k, v] of Object.entries(parsed)) {
+          const trimmedVal = typeof v === 'string' ? v.trim() : '';
+          // Never overwrite an already-populated setting with an empty string from another .env file
+          if (trimmedVal !== '' || !(k in merged)) {
+            merged[k] = trimmedVal;
+          }
+        }
+        // Literally parse secrets so `#`, `=`, `$`, `\`, and `MY_*` are NEVER mangled by dotenv.parse
+        const literalKey = parseRawEnvSecretValue(raw, KIOSK_API_KEY_ENV_NAMES);
+        if (literalKey) {
+          merged[literalKey.keyName] = literalKey.value;
+          kioskApiKeyMatch = {
+            value: literalKey.value,
+            keyName: literalKey.keyName,
+            source: formatShortEnvSource(envPath),
+            fullPath: envPath,
+          };
+        }
+        const literalJwt = parseRawEnvSecretValue(raw, KIOSK_JWT_ENV_NAMES);
+        if (literalJwt) {
+          merged[literalJwt.keyName] = literalJwt.value;
+          kioskJwtMatch = {
+            value: literalJwt.value,
+            keyName: literalJwt.keyName,
+            source: formatShortEnvSource(envPath),
+            fullPath: envPath,
+          };
+        }
         const gateFromEnv = parseEnvGateNumber(raw);
         if (gateFromEnv) {
           merged.__GATE_NUMBER_FROM_ENV = gateFromEnv;
@@ -61,24 +181,58 @@ function loadEnvFromDisk(): Record<string, string> {
       // Ignore unreadable .env file
     }
   }
-  return merged;
+  return { env: merged, kioskApiKeyMatch, kioskJwtMatch };
 }
 
-// Seed process.env on startup from APP_ROOT/.env (never overwrites explicit container env vars)
-for (const envCandidate of [
-  path.join(APP_ROOT, '.env'),
-  path.join(APP_ROOT, 'windows', '.env'),
-]) {
-  if (fs.existsSync(envCandidate)) {
-    dotenv.config({ path: envCandidate, override: false });
+function loadEnvFromDisk(): Record<string, string> {
+  return loadDiskEnvDetailed().env;
+}
+
+// Seed process.env on startup from disk .env files (never overwrites explicit container env vars)
+const initialDiskEnv = loadEnvFromDisk();
+for (const [k, v] of Object.entries(initialDiskEnv)) {
+  if (!k.startsWith('__') && v && !process.env[k]) {
+    process.env[k] = v;
   }
 }
 
-const PORT = Number(process.env.PORT) || 3000;
-const HOST = process.env.HOST || '0.0.0.0';
+function parseCliListenArgs(argv: string[]): { port?: number; host?: string } {
+  let port: number | undefined;
+  let host: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if ((arg === '--port' || arg === '-p') && argv[i + 1]) {
+      const n = Number(argv[++i]);
+      if (Number.isInteger(n) && n > 0 && n <= 65535) port = n;
+    } else if (arg.startsWith('--port=')) {
+      const n = Number(arg.slice('--port='.length));
+      if (Number.isInteger(n) && n > 0 && n <= 65535) port = n;
+    } else if (arg === '--host' && argv[i + 1]) {
+      host = argv[++i];
+    } else if (arg.startsWith('--host=')) {
+      host = arg.slice('--host='.length);
+    }
+  }
+  return { port, host };
+}
+
+const CLI_LISTEN = parseCliListenArgs(process.argv.slice(2));
+const ENV_PORT_RAW = Number(process.env.PORT);
+const NGINX_PORT_NUM = Number(process.env.NGINX_PORT);
+const SAFE_ENV_PORT =
+  Number.isInteger(ENV_PORT_RAW) &&
+  ENV_PORT_RAW > 0 &&
+  (!Number.isInteger(NGINX_PORT_NUM) || ENV_PORT_RAW !== NGINX_PORT_NUM)
+    ? ENV_PORT_RAW
+    : undefined;
+const DEFAULT_APP_PORT = Number(process.env.DEFAULT_APP_PORT) || 3000;
+const PORT = CLI_LISTEN.port || SAFE_ENV_PORT || DEFAULT_APP_PORT;
+const HOST = CLI_LISTEN.host || process.env.HOST || '0.0.0.0';
 
 interface WindowsRuntimeConfigFile extends RuntimeServiceOverrides {
   port?: number;
+  kioskApiKey?: string;
+  DADBAN_KIOSK_API_KEY?: string;
 }
 
 function loadWindowsRuntimeConfig(): WindowsRuntimeConfigFile | null {
@@ -265,6 +419,319 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
+interface ResolvedServerSecretInfo {
+  value: string;
+  source: string;
+  keyName: string;
+  length: number;
+  fingerprint: string;
+  metaString: string;
+}
+
+function buildSecretInfo(value: string, source: string, keyName: string): ResolvedServerSecretInfo {
+  if (!value) {
+    return { value: '', source: 'none', keyName: '', length: 0, fingerprint: '', metaString: '' };
+  }
+  const fingerprint = crypto.createHash('sha256').update(value, 'utf-8').digest('hex').slice(0, 8);
+  const length = value.length;
+  return {
+    value,
+    source,
+    keyName,
+    length,
+    fingerprint,
+    metaString: `len=${length}, fp=${fingerprint}, src=${source}`,
+  };
+}
+
+function resolveServerKioskKeyInfo(): ResolvedServerSecretInfo {
+  const detailed = loadDiskEnvDetailed();
+  if (detailed.kioskApiKeyMatch) {
+    return buildSecretInfo(
+      detailed.kioskApiKeyMatch.value,
+      detailed.kioskApiKeyMatch.source,
+      detailed.kioskApiKeyMatch.keyName
+    );
+  }
+
+  for (const name of KIOSK_API_KEY_ENV_NAMES) {
+    const val = sanitizeKioskSecretValue(process.env[name]);
+    if (val) return buildSecretInfo(val, 'process.env', name);
+  }
+
+  const fileCfg = loadWindowsRuntimeConfig();
+  const fromFileCfg = sanitizeKioskSecretValue(
+    fileCfg?.DADBAN_KIOSK_API_KEY || fileCfg?.kioskApiKey
+  );
+  if (fromFileCfg) {
+    return buildSecretInfo(fromFileCfg, 'kiosk-service.config.json', 'DADBAN_KIOSK_API_KEY');
+  }
+
+  // Also check legacy App.config if an operator placed DADBAN_KIOSK_API_KEY / KioskApiKey there
+  try {
+    const legacyPath =
+      findLegacyExeConfigInDir(APP_ROOT) ||
+      findLegacyExeConfigInDir(path.join(APP_ROOT, 'windows'));
+    if (legacyPath && fs.existsSync(legacyPath)) {
+      const xml = readTextFileSmart(legacyPath);
+      const m = xml.match(
+        /<add\s+[^>]*key=["'](?:DADBAN_KIOSK_API_KEY|KioskApiKey|KIOSK_API_KEY|X_KIOSK_KEY|ApiKey)["'][^>]*value=["']([^"']+)["']/i
+      );
+      const val = sanitizeKioskSecretValue(m?.[1]);
+      if (val) return buildSecretInfo(val, formatShortEnvSource(legacyPath), 'App.config');
+    }
+  } catch {
+    // Ignore unreadable App.config
+  }
+  return buildSecretInfo('', 'none', '');
+}
+
+function getServerKioskApiKey(): string {
+  return resolveServerKioskKeyInfo().value;
+}
+
+function getServerKioskJwtToken(): string {
+  const detailed = loadDiskEnvDetailed();
+  if (detailed.kioskJwtMatch) {
+    return detailed.kioskJwtMatch.value;
+  }
+
+  for (const name of KIOSK_JWT_ENV_NAMES) {
+    const val = sanitizeKioskSecretValue(process.env[name]);
+    if (val) return val;
+  }
+
+  const fileCfg = loadWindowsRuntimeConfig() as
+    | (Record<string, unknown> & { DADBAN_KIOSK_JWT?: string; kioskJwt?: string })
+    | null;
+  return sanitizeKioskSecretValue(
+    typeof fileCfg?.DADBAN_KIOSK_JWT === 'string'
+      ? fileCfg.DADBAN_KIOSK_JWT
+      : typeof fileCfg?.kioskJwt === 'string'
+        ? fileCfg.kioskJwt
+        : undefined
+  );
+}
+
+function getTrustedBackendUrls(): string[] {
+  const cfg = buildEffectiveRuntimeConfig().config;
+  if (!cfg) return [];
+  const urls: string[] = [];
+  for (const candidate of [
+    cfg.kioskApiBase,
+    cfg.backendUrl,
+    cfg.serverPath,
+    cfg.signalServer,
+    cfg.serverRelayAddress,
+  ]) {
+    if (candidate && typeof candidate === 'string' && candidate.trim()) {
+      urls.push(candidate.trim());
+    }
+  }
+  return urls;
+}
+
+function resolveKioskKeyState(
+  targetUrl: string,
+  apiKey: string,
+  jwtToken: string,
+  trustedUrls: string[],
+  authHeaders: Record<string, string>
+): KioskKeyDiagnosticState {
+  if (!requiresKioskApiKeyHeader(targetUrl)) return 'not_applicable';
+  if (!apiKey && !jwtToken) return 'empty';
+  if (authHeaders['X-Kiosk-Key'] || authHeaders['Authorization']) return 'sent';
+  if (!isHostAllowedForKioskKey(targetUrl, trustedUrls)) return 'host_blocked';
+  return 'not_applicable';
+}
+
+function executeNodeHttpSingleHop(
+  targetUrl: string,
+  method: string,
+  headers: Record<string, string>,
+  body: string | Uint8Array | Buffer | undefined,
+  timeoutMs: number
+): Promise<{ status: number; ok: boolean; text: string; location?: string }> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(targetUrl);
+    const transport = parsed.protocol === 'https:' ? https : http;
+    const bodyBuf =
+      body === undefined
+        ? undefined
+        : Buffer.isBuffer(body)
+          ? body
+          : typeof body === 'string'
+            ? Buffer.from(body, 'utf-8')
+            : Buffer.from(body);
+
+    const outHeaders: Record<string, string | number> = { ...headers };
+    if (bodyBuf && outHeaders['Content-Length'] === undefined && outHeaders['content-length'] === undefined) {
+      outHeaders['Content-Length'] = bodyBuf.byteLength;
+    }
+
+    const req = transport.request(
+      parsed,
+      {
+        method,
+        headers: outHeaders,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on('end', () => {
+          const status = res.statusCode || 0;
+          const loc = typeof res.headers.location === 'string' ? res.headers.location : undefined;
+          resolve({
+            status,
+            ok: status >= 200 && status < 300,
+            text: Buffer.concat(chunks).toString('utf-8'),
+            location: loc,
+          });
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`Upstream timeout after ${timeoutMs}ms`));
+    });
+    req.on('error', (err) => reject(err));
+    if (bodyBuf) {
+      req.write(bodyBuf);
+    }
+    req.end();
+  });
+}
+
+/**
+ * Node 16+ compatible HTTP/HTTPS request helper.
+ * Uses native `globalThis.fetch` on Node 18+ and falls back transparently to `node:http` / `node:https`
+ * on older Windows 7 / Node 16 kiosk PCs where `globalThis.fetch` is unavailable.
+ * Automatically injects server-side `X-Kiosk-Key` (+ `X-Api-Key`) for authenticated Dadban backend endpoints
+ * and preserves method/body/auth headers across same-LAN/trusted 301/302/307/308 redirects.
+ */
+async function safeHttpRequest(
+  targetUrl: string,
+  options: {
+    method: string;
+    headers?: Record<string, string>;
+    body?: string | Uint8Array | Buffer;
+    timeoutMs: number;
+  }
+): Promise<{
+  status: number;
+  ok: boolean;
+  text: string;
+  kioskKeyState: KioskKeyDiagnosticState;
+  kioskKeyMeta: string;
+}> {
+  const keyInfo = resolveServerKioskKeyInfo();
+  const apiKey = keyInfo.value;
+  const jwtToken = getServerKioskJwtToken();
+  const trustedUrls = getTrustedBackendUrls();
+
+  let currentUrl = targetUrl;
+  let lastKeyState: KioskKeyDiagnosticState = 'not_applicable';
+
+  const logAuthDiagIfNeeded = (status: number, bodyText: string, keyState: KioskKeyDiagnosticState, urlForLog: string) => {
+    const mentionsApiKey = /api[\s_-]*key|x-kiosk-key|kiosk[\s_-]*key|سکرت|کلید/i.test(bodyText || '');
+    if (status === 401 || mentionsApiKey) {
+      const envHintPath = path.join(APP_ROOT, '.env');
+      const keyDesc =
+        keyState === 'empty'
+          ? `EMPTY (set DADBAN_KIOSK_API_KEY in ${envHintPath})`
+          : keyState === 'sent'
+            ? `SENT (${keyInfo.metaString || 'jwt'}; rejected by backend — verify DADBAN_KIOSK_API_KEY matches server .env)`
+            : keyState === 'host_blocked'
+              ? 'HOST_BLOCKED (set KIOSK_API_BASE in .env to match backend host)'
+              : 'NOT_APPLICABLE (URL path did not match kiosk endpoints)';
+      console.warn(
+        `[auth-warn] HTTP ${status} from ${redactKioskKeyFromText(urlForLog)} | X-Kiosk-Key: ${keyDesc}`
+      );
+    }
+  };
+
+  for (let hop = 0; hop <= 3; hop++) {
+    const authHeaders = buildKioskAuthHeaders(currentUrl, apiKey, trustedUrls, jwtToken);
+    lastKeyState = resolveKioskKeyState(currentUrl, apiKey, jwtToken, trustedUrls, authHeaders);
+    const mergedHeaders: Record<string, string> = {
+      ...(options.headers || {}),
+      ...authHeaders,
+    };
+
+    let hopRes: { status: number; ok: boolean; text: string; location?: string };
+
+    if (typeof globalThis.fetch === 'function') {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), options.timeoutMs);
+      try {
+        const upstream = await globalThis.fetch(currentUrl, {
+          method: options.method,
+          headers: mergedHeaders,
+          body: options.body as BodyInit | undefined,
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+        const text = await upstream.text();
+        hopRes = {
+          status: upstream.status,
+          ok: upstream.ok,
+          text,
+          location: upstream.headers.get('location') || undefined,
+        };
+      } finally {
+        clearTimeout(timeout);
+      }
+    } else {
+      hopRes = await executeNodeHttpSingleHop(
+        currentUrl,
+        options.method,
+        mergedHeaders,
+        options.body,
+        options.timeoutMs
+      );
+    }
+
+    const isRedirect =
+      (hopRes.status === 301 ||
+        hopRes.status === 302 ||
+        hopRes.status === 307 ||
+        hopRes.status === 308) &&
+      Boolean(hopRes.location);
+
+    if (isRedirect && hop < 3 && hopRes.location) {
+      try {
+        const nextUrl = new URL(hopRes.location, currentUrl).toString();
+        if (isValidHttpUrl(nextUrl) && isHostAllowedForKioskKey(nextUrl, trustedUrls)) {
+          currentUrl = nextUrl;
+          continue;
+        }
+      } catch {
+        // Invalid redirect Location; fall through and return response as-is
+      }
+    }
+
+    logAuthDiagIfNeeded(hopRes.status, hopRes.text, lastKeyState, currentUrl);
+    return {
+      status: hopRes.status,
+      ok: hopRes.ok,
+      text: hopRes.text,
+      kioskKeyState: lastKeyState,
+      kioskKeyMeta: lastKeyState === 'sent' ? keyInfo.metaString : '',
+    };
+  }
+
+  return {
+    status: 502,
+    ok: false,
+    text: 'Too many redirects from upstream server',
+    kioskKeyState: lastKeyState,
+    kioskKeyMeta: lastKeyState === 'sent' ? keyInfo.metaString : '',
+  };
+}
+
 function testTcpPort(host: string, port: number, timeoutMs = 1500): Promise<{ open: boolean; latencyMs: number; error?: string }> {
   return new Promise((resolve) => {
     const start = Date.now();
@@ -336,6 +803,40 @@ async function invokeRegisterGateInfo(
   }
 }
 
+async function invokeHubHealthReport(
+  connection: signalR.HubConnection,
+  gateNumber: string
+): Promise<void> {
+  if (connection.state !== signalR.HubConnectionState.Connected) return;
+  const gateNumInt = Number.parseInt(gateNumber, 10) || 1;
+  const totalMemMB = Math.round(os.totalmem() / (1024 * 1024));
+  const freeMemMB = Math.round(os.freemem() / (1024 * 1024));
+  const usedMemPct =
+    totalMemMB > 0 ? Math.round(((totalMemMB - freeMemMB) / totalMemMB) * 1000) / 10 : 0;
+  const load = os.loadavg()[0] || 0;
+  const cpuCount = Math.max(1, os.cpus().length);
+  const cpuUsage = Math.min(100, Math.round((load / cpuCount) * 100 * 10) / 10);
+
+  const report = {
+    DeviceId: os.hostname() || `kiosk-${gateNumInt}`,
+    GateNumber: gateNumInt,
+    Timestamp: new Date().toISOString(),
+    CpuUsage: cpuUsage,
+    MemoryUsage: usedMemPct,
+    DiskTotalMB: 0,
+    DiskFreeMB: 0,
+    DiskUsagePercent: 0,
+    UptimeSeconds: Math.round(os.uptime()),
+    Status: 'ONLINE',
+  };
+
+  try {
+    await connection.invoke('HealthReport', report);
+  } catch {
+    // Ignore if older backend hub does not expose HealthReport
+  }
+}
+
 function getOrCreateSignalRBridge(hubUrl: string, gateNumber: string): SignalRBridgeEntry {
   const cleanGate = String(Number.parseInt(gateNumber, 10) || 1);
   const key = `${hubUrl}|${cleanGate}`;
@@ -348,18 +849,29 @@ function getOrCreateSignalRBridge(hubUrl: string, gateNumber: string): SignalRBr
     return existing;
   }
 
+  // Authenticate SignalR /message connection with X-Kiosk-Key header + ?kiosk_key= query param
+  // (and optional Authorization: Bearer + ?access_token= when DADBAN_KIOSK_JWT is configured).
+  // Keep original `hubUrl` (without secrets) for logs and SSE status payloads.
+  const authHub = buildAuthenticatedSignalRHubUrl(
+    hubUrl,
+    getServerKioskApiKey(),
+    getTrustedBackendUrls(),
+    getServerKioskJwtToken()
+  );
   const connection = new signalR.HubConnectionBuilder()
-    .withUrl(hubUrl, {
+    .withUrl(authHub.connectUrl, {
       transport:
         signalR.HttpTransportType.WebSockets | signalR.HttpTransportType.LongPolling,
+      headers: authHub.authenticated ? authHub.headers : undefined,
     })
     .withAutomaticReconnect([0, 2000, 5000, 10000])
     .configureLogging(signalR.LogLevel.None)
     .build();
 
+  const safeHubUrl = redactKioskKeyFromText(hubUrl);
   const entry: SignalRBridgeEntry = {
     key,
-    hubUrl,
+    hubUrl: safeHubUrl,
     gateNumber: cleanGate,
     connection,
     clients: new Set(),
@@ -375,7 +887,7 @@ function getOrCreateSignalRBridge(hubUrl: string, gateNumber: string): SignalRBr
   const broadcastStatus = (nextStatus: SignalRBridgeEntry['status']) => {
     entry.status = nextStatus;
     for (const client of entry.clients) {
-      writeSseEvent(client, 'status', { status: nextStatus, hubUrl, gateNumber: cleanGate });
+      writeSseEvent(client, 'status', { status: nextStatus, hubUrl: safeHubUrl, gateNumber: cleanGate });
     }
   };
 
@@ -439,7 +951,7 @@ function getOrCreateSignalRBridge(hubUrl: string, gateNumber: string): SignalRBr
         if (!entry.loggedOffline) {
           entry.loggedOffline = true;
           console.log(
-            `[signalr-bridge] Hub ${hubUrl} is currently unreachable; waiting in background retry mode.`
+            `[signalr-bridge] Hub ${safeHubUrl} is currently unreachable; waiting in background retry mode.`
           );
         }
         broadcastStatus('disconnected');
@@ -462,13 +974,14 @@ function getOrCreateSignalRBridge(hubUrl: string, gateNumber: string): SignalRBr
       entry.retryAttempt = 0;
       entry.loggedOffline = false;
       broadcastStatus('connected');
-      console.log(`[signalr-bridge] Connected to ${hubUrl} (gate ${cleanGate})`);
+      console.log(`[signalr-bridge] Connected to ${safeHubUrl} (gate ${cleanGate})`);
       await invokeRegisterGateInfo(connection, cleanGate);
+      await invokeHubHealthReport(connection, cleanGate);
     } catch {
       if (!entry.loggedOffline) {
         entry.loggedOffline = true;
         console.log(
-          `[signalr-bridge] SignalR negotiation pending for ${hubUrl}; retrying with backoff.`
+          `[signalr-bridge] SignalR negotiation pending for ${safeHubUrl}; retrying with backoff.`
         );
       }
       broadcastStatus('disconnected');
@@ -484,7 +997,9 @@ function getOrCreateSignalRBridge(hubUrl: string, gateNumber: string): SignalRBr
     entry.retryAttempt = 0;
     entry.loggedOffline = false;
     broadcastStatus('connected');
-    void invokeRegisterGateInfo(connection, cleanGate);
+    void invokeRegisterGateInfo(connection, cleanGate).then(() =>
+      invokeHubHealthReport(connection, cleanGate)
+    );
   });
 
   connection.onclose(() => {
@@ -572,6 +1087,118 @@ async function createServer() {
     });
   });
 
+  // Per-gate entry deduplication & cooldown guard:
+  // Prevents double gate opening caused by concurrent submits, fallback retries, touchscreen double-taps,
+  // or two kiosk windows open at once.
+  const ENTRY_APPROVAL_COOLDOWN_MS = 6500;
+  interface CachedUpstreamEntry {
+    status: number;
+    ok: boolean;
+    body: string;
+    latencyMs: number;
+    kioskKeyState: KioskKeyDiagnosticState;
+    kioskKeyMeta: string;
+    targetUrl: string;
+    approvedAt: number;
+  }
+  const inFlightGateEntries = new Map<string, Promise<CachedUpstreamEntry>>();
+  const recentApprovedGateEntries = new Map<string, CachedUpstreamEntry>();
+
+  async function executeWithGateEntryGuard(
+    targetUrl: string,
+    method: string,
+    bodyForGateKey: unknown,
+    runner: () => Promise<{
+      status: number;
+      ok: boolean;
+      body: string;
+      latencyMs: number;
+      kioskKeyState: KioskKeyDiagnosticState;
+      kioskKeyMeta: string;
+    }>
+  ): Promise<{
+    status: number;
+    ok: boolean;
+    body: string;
+    latencyMs: number;
+    kioskKeyState: KioskKeyDiagnosticState;
+    kioskKeyMeta: string;
+    deduplicated: boolean;
+  }> {
+    const shouldGuard = method === 'POST' && isGateEntryUpstreamUrl(targetUrl);
+    if (!shouldGuard) {
+      const fresh = await runner();
+      return { ...fresh, deduplicated: false };
+    }
+
+    const gateKey = extractGateKeyFromRequest(targetUrl, bodyForGateKey);
+    const now = Date.now();
+    const recent = recentApprovedGateEntries.get(gateKey);
+    if (recent && now - recent.approvedAt < ENTRY_APPROVAL_COOLDOWN_MS) {
+      const elapsed = now - recent.approvedAt;
+      console.warn(
+        `[entry-dedup] Blocked duplicate gate-opening POST for gate ${gateKey} (${elapsed}ms after approval; requested=${redactKioskKeyFromText(targetUrl)}; original=${redactKioskKeyFromText(recent.targetUrl)})`
+      );
+      return {
+        status: recent.status,
+        ok: recent.ok,
+        body: recent.body,
+        latencyMs: 0,
+        kioskKeyState: recent.kioskKeyState,
+        kioskKeyMeta: recent.kioskKeyMeta,
+        deduplicated: true,
+      };
+    }
+
+    const existingPromise = inFlightGateEntries.get(gateKey);
+    if (existingPromise) {
+      console.warn(
+        `[entry-dedup] Coalesced concurrent in-flight gate-opening POST for gate ${gateKey} (${redactKioskKeyFromText(targetUrl)})`
+      );
+      const shared = await existingPromise;
+      return {
+        status: shared.status,
+        ok: shared.ok,
+        body: shared.body,
+        latencyMs: shared.latencyMs,
+        kioskKeyState: shared.kioskKeyState,
+        kioskKeyMeta: shared.kioskKeyMeta,
+        deduplicated: true,
+      };
+    }
+
+    const pending = (async (): Promise<CachedUpstreamEntry> => {
+      const result = await runner();
+      const entry: CachedUpstreamEntry = {
+        ...result,
+        targetUrl,
+        approvedAt: Date.now(),
+      };
+      if (isEntryResponseGateOpeningSuccess(result.status, result.body, targetUrl)) {
+        recentApprovedGateEntries.set(gateKey, entry);
+      }
+      return entry;
+    })();
+
+    inFlightGateEntries.set(gateKey, pending);
+    try {
+      const resolved = await pending;
+      return {
+        status: resolved.status,
+        ok: resolved.ok,
+        body: resolved.body,
+        latencyMs: resolved.latencyMs,
+        kioskKeyState: resolved.kioskKeyState,
+        kioskKeyMeta: resolved.kioskKeyMeta,
+        deduplicated: false,
+      };
+    } finally {
+      if (inFlightGateEntries.get(gateKey) === pending) {
+        inFlightGateEntries.delete(gateKey);
+      }
+    }
+  }
+
   // Raw multipart pass-through for exact Dadban ImageUpload/upload forwarding
   app.post(
     '/api/proxy/upload',
@@ -584,91 +1211,64 @@ async function createServer() {
       }
 
       const contentType = req.headers['content-type'];
-      const controller = new AbortController();
-      // Mirrors httpClient.Timeout for AI biometric verification on LAN servers
-      const timeout = setTimeout(() => controller.abort(), 45000);
+      const rawBody = Buffer.isBuffer(req.body)
+        ? new Uint8Array(req.body)
+        : undefined;
 
       try {
-        const rawBody = Buffer.isBuffer(req.body)
-          ? new Uint8Array(req.body)
-          : undefined;
-        const upstream = await fetch(targetUrl, {
-          method: 'POST',
-          headers: contentType ? { 'Content-Type': contentType } : undefined,
-          body: rawBody,
-          signal: controller.signal,
+        const result = await executeWithGateEntryGuard(targetUrl, 'POST', undefined, async () => {
+          const start = Date.now();
+          const upstream = await safeHttpRequest(targetUrl, {
+            method: 'POST',
+            headers: contentType ? { 'Content-Type': contentType } : undefined,
+            body: rawBody,
+            timeoutMs: 45000,
+          });
+          if (!upstream.ok) {
+            console.warn(
+              `[upload-proxy] ${upstream.status} from ${redactKioskKeyFromText(targetUrl)} (${upstream.text.length} bytes): ${upstream.text.slice(0, 200)}`
+            );
+          }
+          return {
+            status: upstream.status,
+            ok: upstream.ok,
+            body: upstream.text,
+            latencyMs: Date.now() - start,
+            kioskKeyState: upstream.kioskKeyState,
+            kioskKeyMeta: upstream.kioskKeyMeta,
+          };
         });
 
-        const text = await upstream.text();
-        if (!upstream.ok) {
-          console.warn(
-            `[upload-proxy] ${upstream.status} from ${targetUrl} (${text.length} bytes): ${text.slice(0, 200)}`
-          );
+        res.setHeader('X-Dadban-Kiosk-Key-State', result.kioskKeyState);
+        if (result.kioskKeyMeta) {
+          res.setHeader('X-Dadban-Kiosk-Key-Meta', result.kioskKeyMeta);
         }
-        res.status(upstream.status).type('text/plain; charset=utf-8').send(text);
+        if (result.deduplicated) {
+          res.setHeader('X-Dadban-Deduplicated', 'true');
+        }
+        res.status(result.status).type('text/plain; charset=utf-8').send(result.body);
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Unknown error';
+        const message = redactKioskKeyFromText(err instanceof Error ? err.message : 'Unknown error');
         res.status(502).json({
           error: 'خطا در ارتباط با سرور',
           detail: message,
-          targetUrl,
+          targetUrl: redactKioskKeyFromText(targetUrl),
         });
-      } finally {
-        clearTimeout(timeout);
       }
     }
   );
 
   app.use(express.json({ limit: '15mb' }));
 
-  // Exact GET/POST forwarder for OpenGate (/api/Kiosk/OpenGate POST, local relay GET, or legacy server relay GET)
-  app.post('/api/proxy/open-gate', async (req, res) => {
-    const targetUrl = String(req.body?.url || '').trim();
-    const method = String(req.body?.method || 'GET').toUpperCase() === 'POST' ? 'POST' : 'GET';
-    if (!targetUrl || !isValidHttpUrl(targetUrl)) {
-      res.status(400).json({ ok: false, error: 'آدرس رله نامعتبر است' });
-      return;
-    }
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
-
-    try {
-      const hasBody = method === 'POST';
-      const upstream = await fetch(targetUrl, {
-        method,
-        headers: hasBody ? { 'Content-Type': 'application/json' } : undefined,
-        body: hasBody ? JSON.stringify(req.body?.body ?? {}) : undefined,
-        signal: controller.signal,
-      });
-      const body = await upstream.text();
-      const trimmed = body.trim().toLowerCase();
-      const isHtmlFallback =
-        trimmed.startsWith('<!doctype html') || trimmed.startsWith('<html');
-      if (!upstream.ok || isHtmlFallback) {
-        console.warn(
-          `[open-gate-proxy] ${method} ${targetUrl} -> HTTP ${upstream.status}${isHtmlFallback ? ' (HTML fallback)' : ''}: ${body.slice(0, 160)}`
-        );
-      }
-      res.json({
-        ok: upstream.ok && !isHtmlFallback,
-        status: upstream.status,
-        body: body.slice(0, 1000),
-        error: isHtmlFallback
-          ? 'اندپوینت OpenGate در بک‌اند پیاده‌سازی نشده است (SPA HTML Fallback)'
-          : !upstream.ok
-            ? `HTTP ${upstream.status}`
-            : undefined,
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unknown error';
-      res.status(502).json({
-        ok: false,
-        error: message,
-      });
-    } finally {
-      clearTimeout(timeout);
-    }
+  // Client-side gate-opening dispatch is globally disabled across all traffic modes;
+  // the central backend server dispatches all gate-opening commands itself.
+  app.post('/api/proxy/open-gate', (_req, res) => {
+    res.json({
+      ok: true,
+      status: 200,
+      disabled: true,
+      body: 'Server-controlled gate opening; kiosk open-gate command is disabled',
+    });
   });
 
   // Transparent JSON forwarder for /api/Kiosk/Config, /Branches, /PreRegister, /Queue/{id}, /Health
@@ -685,47 +1285,59 @@ async function createServer() {
       return;
     }
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 15000);
     const start = Date.now();
-
     try {
-      const hasBody = method === 'POST' || method === 'PUT';
-      const headers: Record<string, string> = {
-        'Cache-Control': 'no-cache, no-store, max-age=0',
-        Pragma: 'no-cache',
-      };
-      if (hasBody) {
-        headers['Content-Type'] = 'application/json';
-      }
-      const upstream = await fetch(targetUrl, {
-        method,
-        headers,
-        body: hasBody ? JSON.stringify(req.body?.body ?? {}) : undefined,
-        signal: controller.signal,
+      const result = await executeWithGateEntryGuard(targetUrl, method, req.body?.body, async () => {
+        const reqStart = Date.now();
+        const hasBody = method === 'POST' || method === 'PUT';
+        const headers: Record<string, string> = {
+          'Cache-Control': 'no-cache, no-store, max-age=0',
+          Pragma: 'no-cache',
+        };
+        if (hasBody) {
+          headers['Content-Type'] = 'application/json';
+        }
+        const upstream = await safeHttpRequest(targetUrl, {
+          method,
+          headers,
+          body: hasBody ? JSON.stringify(req.body?.body ?? {}) : undefined,
+          timeoutMs: 15000,
+        });
+        if (!upstream.ok) {
+          console.warn(
+            `[json-proxy] ${method} ${redactKioskKeyFromText(targetUrl)} -> HTTP ${upstream.status} (${upstream.text.length} bytes): ${upstream.text.slice(0, 180)}`
+          );
+        }
+        return {
+          ok: upstream.ok,
+          status: upstream.status,
+          latencyMs: Date.now() - reqStart,
+          body: upstream.text,
+          kioskKeyState: upstream.kioskKeyState,
+          kioskKeyMeta: upstream.kioskKeyMeta,
+        };
       });
-      const text = await upstream.text();
-      if (!upstream.ok) {
-        console.warn(
-          `[json-proxy] ${method} ${targetUrl} -> HTTP ${upstream.status} (${text.length} bytes): ${text.slice(0, 180)}`
-        );
+
+      if (result.deduplicated) {
+        res.setHeader('X-Dadban-Deduplicated', 'true');
       }
       res.json({
-        ok: upstream.ok,
-        status: upstream.status,
-        latencyMs: Date.now() - start,
-        body: text,
+        ok: result.ok,
+        status: result.status,
+        latencyMs: result.latencyMs,
+        body: result.body,
+        kioskKeyState: result.kioskKeyState,
+        kioskKeyMeta: result.kioskKeyMeta || undefined,
+        deduplicated: result.deduplicated || undefined,
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unknown error';
+      const message = redactKioskKeyFromText(err instanceof Error ? err.message : 'Unknown error');
       res.status(502).json({
         ok: false,
         status: 0,
         latencyMs: Date.now() - start,
         error: message,
       });
-    } finally {
-      clearTimeout(timeout);
     }
   });
 
@@ -752,34 +1364,29 @@ async function createServer() {
       return;
     }
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 3500);
     const start = Date.now();
 
     try {
-      const upstream = await fetch(targetUrl, {
+      const upstream = await safeHttpRequest(targetUrl, {
         method,
         headers: method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
         body: method === 'POST' ? JSON.stringify(req.body?.body ?? {}) : undefined,
-        signal: controller.signal,
+        timeoutMs: 3500,
       });
-      const text = await upstream.text();
       res.json({
         ok: upstream.ok,
         status: upstream.status,
         latencyMs: Date.now() - start,
-        body: text.slice(0, 4000),
+        body: upstream.text.slice(0, 4000),
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unknown error';
+      const message = redactKioskKeyFromText(err instanceof Error ? err.message : 'Unknown error');
       res.json({
         ok: false,
         status: 0,
         latencyMs: Date.now() - start,
         error: message,
       });
-    } finally {
-      clearTimeout(timeout);
     }
   });
 
@@ -837,7 +1444,138 @@ async function createServer() {
 
   // Runtime configuration loaded from old App.config, windows/kiosk-service.config.json, and .env (GATE_NUMBER)
   app.get('/api/system/runtime-config', (_req, res) => {
-    res.json(buildEffectiveRuntimeConfig());
+    const keyInfo = resolveServerKioskKeyInfo();
+    res.json({
+      ...buildEffectiveRuntimeConfig(),
+      kioskApiKeyConfigured: Boolean(keyInfo.value),
+      kioskApiKeyLength: keyInfo.length,
+      kioskApiKeyFingerprint: keyInfo.fingerprint || undefined,
+      kioskApiKeySource: keyInfo.value ? keyInfo.source : undefined,
+      kioskJwtConfigured: Boolean(getServerKioskJwtToken()),
+    });
+  });
+
+  // Allowlisted persistence of camera/rotation/kiosk calibration settings to APP_ROOT/.env
+  // (and windows/kiosk-service.config.json when present)
+  app.post('/api/system/save-env-config', (req, res) => {
+    const rawUpdates = req.body?.updates;
+    if (!rawUpdates || typeof rawUpdates !== 'object' || Array.isArray(rawUpdates)) {
+      res.status(400).json({ ok: false, error: 'ساختار داده‌های تنظیمات نامعتبر است' });
+      return;
+    }
+
+    const sanitized: Record<string, string | number | boolean> = {};
+    const savedKeys: string[] = [];
+
+    for (const [rawKey, rawVal] of Object.entries(rawUpdates as Record<string, unknown>)) {
+      const key = String(rawKey).trim().toUpperCase();
+      if (!ALLOWED_PERSISTABLE_ENV_KEYS.has(key)) continue;
+      if (typeof rawVal === 'boolean') {
+        sanitized[key] = rawVal;
+        savedKeys.push(key);
+      } else if (typeof rawVal === 'number' && Number.isFinite(rawVal)) {
+        sanitized[key] = rawVal;
+        savedKeys.push(key);
+      } else if (typeof rawVal === 'string') {
+        // Strip CR/LF/NUL and limit string length to prevent injection or oversized payloads
+        sanitized[key] = rawVal.replace(/[\r\n\0]+/g, ' ').trim().slice(0, 256);
+        savedKeys.push(key);
+      }
+    }
+
+    if (savedKeys.length === 0) {
+      res.status(400).json({ ok: false, error: 'هیچ کلید مجاز برای ذخیره ارسال نشده است' });
+      return;
+    }
+
+    const envPath = path.resolve(APP_ROOT, '.env');
+    const appRootWithSep = APP_ROOT.endsWith(path.sep) ? APP_ROOT : `${APP_ROOT}${path.sep}`;
+    if (!envPath.startsWith(appRootWithSep)) {
+      res.status(403).json({ ok: false, error: 'مسیر ذخیره فایل تنظیمات مجاز نیست' });
+      return;
+    }
+
+    try {
+      let existingContent = '';
+      if (fs.existsSync(envPath)) {
+        existingContent = fs.readFileSync(envPath, 'utf-8').replace(/^\uFEFF/, '');
+      } else {
+        const examplePath = path.resolve(APP_ROOT, '.env.example');
+        if (fs.existsSync(examplePath)) {
+          existingContent = fs.readFileSync(examplePath, 'utf-8').replace(/^\uFEFF/, '');
+        }
+      }
+
+      const nextContent = upsertEnvFileContent(existingContent, sanitized);
+      const tmpPath = `${envPath}.tmp.${process.pid}`;
+      try {
+        fs.writeFileSync(tmpPath, nextContent, 'utf-8');
+        fs.renameSync(tmpPath, envPath);
+      } catch {
+        // Fallback for Windows file locks where atomic rename over an existing file can fail
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup
+        }
+        fs.writeFileSync(envPath, nextContent, 'utf-8');
+      }
+
+      for (const [k, v] of Object.entries(sanitized)) {
+        process.env[k] = String(v);
+      }
+
+      // Keep windows/kiosk-service.config.json synchronized if it already exists on this PC
+      let serviceConfigUpdated = false;
+      const serviceCfgPath = path.resolve(APP_ROOT, 'windows', 'kiosk-service.config.json');
+      if (serviceCfgPath.startsWith(appRootWithSep) && fs.existsSync(serviceCfgPath)) {
+        try {
+          const rawJson = fs.readFileSync(serviceCfgPath, 'utf-8').replace(/^\uFEFF/, '');
+          const parsedCfg = JSON.parse(rawJson) as Record<string, unknown>;
+          const keyMap: Record<string, string> = {
+            FACE_CAMERA_INDEX: 'faceCameraIndex',
+            MADRAK_CAMERA_INDEX: 'madrakCameraIndex',
+            FACE_CAMERA_DEVICE_ID: 'faceCameraDeviceId',
+            MADRAK_CAMERA_DEVICE_ID: 'madrakCameraDeviceId',
+            FACE_CAMERA_LABEL: 'faceCameraLabel',
+            MADRAK_CAMERA_LABEL: 'madrakCameraLabel',
+            FACE_CAMERA_ROTATION: 'faceCameraRotation',
+            MADRAK_CAMERA_ROTATION_CART: 'madrakCameraRotationCart',
+            MADRAK_CAMERA_ROTATION_DOCS: 'madrakCameraRotationDocs',
+            FACE_CAMERA_MIRROR: 'faceCameraMirror',
+            MADRAK_CAMERA_MIRROR: 'madrakCameraMirror',
+            SWAP_DUAL_CAMERAS: 'swapDualCameras',
+            FACE_CENTER_THRESHOLD: 'faceCenterThreshold',
+            TRAFFIC_MODE: 'trafficMode',
+            SYNC_TRAFFIC_MODE_FROM_SERVER: 'syncTrafficModeFromServer',
+            GATE_NUMBER: 'gateNumber',
+            BRANCH_NAME: 'branchName',
+            PRINTER_NAME: 'printerName',
+          };
+          for (const [envKey, val] of Object.entries(sanitized)) {
+            const camel = keyMap[envKey];
+            if (camel) {
+              parsedCfg[camel] = val;
+            }
+          }
+          fs.writeFileSync(serviceCfgPath, `${JSON.stringify(parsedCfg, null, 2)}\n`, 'utf-8');
+          serviceConfigUpdated = true;
+        } catch {
+          // Ignore non-fatal sync error; .env is primary source of truth
+        }
+      }
+
+      res.json({
+        ok: true,
+        savedKeys,
+        envPath,
+        serviceConfigUpdated,
+        runtimeConfig: buildEffectiveRuntimeConfig().config,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'خطا در نوشتن فایل .env';
+      res.status(500).json({ ok: false, error: msg });
+    }
   });
 
   // SpoolerManager.EnsureSpoolerRunning equivalent for kiosk thermal printer monitoring
@@ -895,6 +1633,178 @@ async function createServer() {
     });
   });
 
+  // Silent 60mm/80mm POS80 thermal receipt printer endpoint (mirrors legacy WinForms Root.PrintAppointment)
+  app.post('/api/system/print-ticket', async (req, res) => {
+    const receipt = sanitizeReceiptForPrint(req.body);
+    if (!receipt) {
+      res.status(400).json({
+        ok: false,
+        printed: false,
+        error: 'شماره نوبت یا اطلاعات قبض برای چاپ معتبر نیست',
+      });
+      return;
+    }
+
+    if (process.platform !== 'win32') {
+      res.json({
+        ok: true,
+        printed: true,
+        mode: 'simulated',
+        printerName: receipt.printerName,
+        ticketNumber: receipt.ticketNumber,
+        message: 'چاپ فیش در محیط غیر ویندوزی شبیه‌سازی شد',
+      });
+      return;
+    }
+
+    const tmpJsonPath = path.join(
+      os.tmpdir(),
+      `dadban-ticket-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`
+    );
+
+    const payload = {
+      ...receipt,
+      persianTicketNumber: toPersianNumbers(receipt.ticketNumber),
+      persianGateNumber: toPersianNumbers(receipt.gateNumber),
+      persianJalaliDate: toPersianNumbers(receipt.jalaliDate),
+      persianTimeStr: toPersianNumbers(receipt.timeStr),
+      persianCompanionsCount:
+        receipt.companionsCount > 0 ? toPersianNumbers(receipt.companionsCount) : '',
+    };
+
+    const psScript = [
+      '$ErrorActionPreference = "Stop"',
+      'Add-Type -AssemblyName System.Drawing',
+      '$jsonPath = $env:DADBAN_PRINT_JSON_PATH',
+      'if (-not $jsonPath -or -not (Test-Path -LiteralPath $jsonPath)) { throw "Missing receipt payload" }',
+      '$raw = [System.IO.File]::ReadAllText($jsonPath, [System.Text.Encoding]::UTF8)',
+      '$data = $raw | ConvertFrom-Json',
+      '$doc = New-Object System.Drawing.Printing.PrintDocument',
+      '$doc.DocumentName = "Dadban-Ticket-" + [string]$data.ticketNumber',
+      '$doc.PrintController = New-Object System.Drawing.Printing.StandardPrintController',
+      '$targetPrinter = [string]$data.printerName',
+      '$installed = [System.Drawing.Printing.PrinterSettings]::InstalledPrinters',
+      '$matchedPrinter = $null',
+      'if ($targetPrinter) {',
+      '  foreach ($p in $installed) {',
+      '    if ($p -ieq $targetPrinter) { $matchedPrinter = $p; break }',
+      '  }',
+      '  if (-not $matchedPrinter) {',
+      '    foreach ($p in $installed) {',
+      '      if ($p -ilike ("*" + $targetPrinter + "*")) { $matchedPrinter = $p; break }',
+      '    }',
+      '  }',
+      '}',
+      'if ($matchedPrinter) { $doc.PrinterSettings.PrinterName = $matchedPrinter }',
+      'if (-not $doc.PrinterSettings.IsValid) { throw ("چاپگر معتبر یافت نشد: " + $targetPrinter) }',
+      '$doc.add_PrintPage({',
+      '  param($sender, $e)',
+      '  $g = $e.Graphics',
+      '  $brush = [System.Drawing.Brushes]::Black',
+      '  $w = [Math]::Max(200, [Math]::Min(285, [int]$e.PageBounds.Width - 12))',
+      '  $y = 8',
+      '  $fmtCenter = New-Object System.Drawing.StringFormat',
+      '  $fmtCenter.Alignment = [System.Drawing.StringAlignment]::Center',
+      '  $fmtCenter.FormatFlags = [System.Drawing.StringFormatFlags]::DirectionRightToLeft',
+      '  $fmtRight = New-Object System.Drawing.StringFormat',
+      '  $fmtRight.Alignment = [System.Drawing.StringAlignment]::Near',
+      '  $fmtRight.FormatFlags = [System.Drawing.StringFormatFlags]::DirectionRightToLeft',
+      '  $fTitle = New-Object System.Drawing.Font("Tahoma", 10, [System.Drawing.FontStyle]::Bold)',
+      '  $fBody = New-Object System.Drawing.Font("Tahoma", 9, [System.Drawing.FontStyle]::Regular)',
+      '  $fBold = New-Object System.Drawing.Font("Tahoma", 10, [System.Drawing.FontStyle]::Bold)',
+      '  $fTurn = New-Object System.Drawing.Font("Tahoma", 24, [System.Drawing.FontStyle]::Bold)',
+      '  $fSmall = New-Object System.Drawing.Font("Tahoma", 8, [System.Drawing.FontStyle]::Regular)',
+      '  try {',
+      '    $rect = New-Object System.Drawing.RectangleF(6, $y, $w, 34)',
+      '    $g.DrawString([string]$data.branchName, $fTitle, $brush, $rect, $fmtCenter)',
+      '    $y += 32',
+      '    $g.DrawString("------------------------------", $fSmall, $brush, (New-Object System.Drawing.RectangleF(6, $y, $w, 16)), $fmtCenter)',
+      '    $y += 16',
+      '    $dateLine = ([string]$data.persianJalaliDate + "   " + [string]$data.persianTimeStr).Trim()',
+      '    if ($dateLine) {',
+      '      $g.DrawString($dateLine, $fBody, $brush, (New-Object System.Drawing.RectangleF(6, $y, $w, 20)), $fmtCenter)',
+      '      $y += 22',
+      '    }',
+      '    $g.DrawString("نوبت شما", $fBold, $brush, (New-Object System.Drawing.RectangleF(6, $y, $w, 22)), $fmtCenter)',
+      '    $y += 22',
+      '    $g.DrawString([string]$data.persianTicketNumber, $fTurn, $brush, (New-Object System.Drawing.RectangleF(6, $y, $w, 46)), $fmtCenter)',
+      '    $y += 46',
+      '    if ($data.departmentName) {',
+      '      $g.DrawString("------------------------------", $fSmall, $brush, (New-Object System.Drawing.RectangleF(6, $y, $w, 16)), $fmtCenter)',
+      '      $y += 16',
+      '      $g.DrawString(("مقصد: " + [string]$data.departmentName), $fBold, $brush, (New-Object System.Drawing.RectangleF(6, $y, $w, 26)), $fmtRight)',
+      '      $y += 24',
+      '    }',
+      '    if ($data.departmentLocation) {',
+      '      $g.DrawString([string]$data.departmentLocation, $fSmall, $brush, (New-Object System.Drawing.RectangleF(6, $y, $w, 22)), $fmtRight)',
+      '      $y += 20',
+      '    }',
+      '    if ($data.persianCompanionsCount) {',
+      '      $g.DrawString(("تعداد همراه: " + [string]$data.persianCompanionsCount + " نفر"), $fBody, $brush, (New-Object System.Drawing.RectangleF(6, $y, $w, 20)), $fmtRight)',
+      '      $y += 20',
+      '    }',
+      '    $g.DrawString("------------------------------", $fSmall, $brush, (New-Object System.Drawing.RectangleF(6, $y, $w, 16)), $fmtCenter)',
+      '    $y += 18',
+      '    $g.DrawString("لطفاً تا فراخوانی نوبت منتظر بمانید", $fBody, $brush, (New-Object System.Drawing.RectangleF(6, $y, $w, 24)), $fmtCenter)',
+      '    $y += 22',
+      '    $g.DrawString(("گیت شماره " + [string]$data.persianGateNumber), $fSmall, $brush, (New-Object System.Drawing.RectangleF(6, $y, $w, 18)), $fmtCenter)',
+      '    $e.HasMorePages = $false',
+      '  } finally {',
+      '    $fmtCenter.Dispose(); $fmtRight.Dispose(); $fTitle.Dispose(); $fBody.Dispose(); $fBold.Dispose(); $fTurn.Dispose(); $fSmall.Dispose()',
+      '  }',
+      '})',
+      'try {',
+      '  $doc.Print()',
+      '  Write-Output ("PRINTED:" + $doc.PrinterSettings.PrinterName)',
+      '} finally {',
+      '  $doc.Dispose()',
+      '}',
+    ].join('\n');
+
+    try {
+      fs.writeFileSync(tmpJsonPath, JSON.stringify(payload), 'utf-8');
+      const encodedCommand = Buffer.from(psScript, 'utf16le').toString('base64');
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedCommand],
+        {
+          timeout: 15000,
+          windowsHide: true,
+          env: { ...process.env, DADBAN_PRINT_JSON_PATH: tmpJsonPath },
+        }
+      );
+      const usedPrinter =
+        stdout
+          .split(/\r?\n/)
+          .find((l) => l.startsWith('PRINTED:'))
+          ?.replace('PRINTED:', '')
+          .trim() || receipt.printerName;
+      res.json({
+        ok: true,
+        printed: true,
+        mode: 'windows_spooler',
+        printerName: usedPrinter,
+        ticketNumber: receipt.ticketNumber,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'خطا در چاپ قبض روی چاپگر حرارتی';
+      res.status(500).json({
+        ok: false,
+        printed: false,
+        printerName: receipt.printerName,
+        error: msg,
+      });
+    } finally {
+      try {
+        if (fs.existsSync(tmpJsonPath)) {
+          fs.unlinkSync(tmpJsonPath);
+        }
+      } catch {
+        // Ignore temp file cleanup error
+      }
+    }
+  });
+
   const isRunningBundledServer = path.basename(__filename) === 'server.mjs';
   const isProd =
     process.env.NODE_ENV === 'production' ||
@@ -918,17 +1828,25 @@ async function createServer() {
     distCandidates[0];
 
   let servedByVite = false;
+  let viteServer: { close: () => Promise<void> } | null = null;
   if (!isProd) {
     try {
       const { createServer: createViteServer } = await import('vite');
+      const disableHmr = process.env.DISABLE_HMR === 'true';
       const vite = await createViteServer({
-        server: { middlewareMode: true },
+        server: {
+          middlewareMode: true,
+          hmr: disableHmr ? false : undefined,
+          watch: disableHmr ? null : undefined,
+        },
         appType: 'spa',
       });
+      viteServer = vite;
       app.use(vite.middlewares);
       servedByVite = true;
-    } catch {
-      // Offline / no node_modules fallback to prebuilt dist/
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`Vite dev middleware unavailable (${msg}); falling back to static dist.`);
     }
   }
 
@@ -990,21 +1908,36 @@ async function createServer() {
   );
 
   const effectiveRuntime = buildEffectiveRuntimeConfig();
-  const listenPort = Number(process.env.PORT) || effectiveRuntime.config?.port || PORT;
+  const runtimePort =
+    effectiveRuntime.config?.port &&
+    (!Number.isInteger(NGINX_PORT_NUM) || effectiveRuntime.config.port !== NGINX_PORT_NUM)
+      ? effectiveRuntime.config.port
+      : undefined;
+  const listenPort = CLI_LISTEN.port || SAFE_ENV_PORT || runtimePort || PORT;
 
   const server = app.listen(listenPort, HOST, () => {
+    const keyInfo = resolveServerKioskKeyInfo();
     console.log(
-      `Dadban Gate Server (${isProd ? 'production' : 'development'}) running on http://${HOST}:${listenPort} (root: ${APP_ROOT}, gate: ${effectiveRuntime.config?.gateNumber || 'default'}, legacyConfig: ${effectiveRuntime.config?.legacyConfigLoaded ? effectiveRuntime.config.legacyConfigPath : 'none'})`
+      `Dadban Gate Server (${isProd ? 'production' : 'development'}) running on http://${HOST}:${listenPort} (root: ${APP_ROOT}, gate: ${effectiveRuntime.config?.gateNumber || 'default'}, kioskApiKey: ${keyInfo.value ? `configured [${keyInfo.metaString}]` : 'empty'}, legacyConfig: ${effectiveRuntime.config?.legacyConfigLoaded ? effectiveRuntime.config.legacyConfigPath : 'none'})`
     );
   });
 
-  server.on('error', (err) => {
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(
+        `Port ${listenPort} is already in use (another Dadban Gate Kiosk server or service is already running on http://${HOST}:${listenPort}). Stop the existing process or change PORT in .env.`
+      );
+      stopAllSignalRBridges();
+      void viteServer?.close().catch(() => {});
+      process.exit(1);
+    }
     console.error('HTTP server socket error:', err);
   });
 
   const shutdown = (signal: string) => {
     console.log(`Received ${signal}; shutting down Dadban Gate Server gracefully...`);
     stopAllSignalRBridges();
+    void viteServer?.close().catch(() => {});
     server.close(() => {
       process.exit(0);
     });

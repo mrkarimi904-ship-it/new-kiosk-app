@@ -18,9 +18,157 @@ export interface OpenedDualCameras {
   madrakStream: MediaStream | null;
   faceLabel: string;
   madrakLabel: string;
+  faceDeviceId: string;
+  madrakDeviceId: string;
+  availableCameras: VideoInputDescriptor[];
   cameraCount: number;
   autoDetectedLabels: boolean;
   permissionError?: string;
+}
+
+const CAMERA_PERMISSION_KEY = 'dadban_camera_permission_granted';
+
+export type CameraPermissionState = 'granted' | 'denied' | 'prompt' | 'unknown';
+
+function readRememberedCameraGrant(): boolean {
+  try {
+    return window.localStorage.getItem(CAMERA_PERMISSION_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeRememberedCameraGrant(granted: boolean): void {
+  try {
+    if (granted) {
+      window.localStorage.setItem(CAMERA_PERMISSION_KEY, '1');
+    } else {
+      window.localStorage.removeItem(CAMERA_PERMISSION_KEY);
+    }
+  } catch {
+    // ignore storage errors on restricted profiles
+  }
+}
+
+export async function queryCameraPermissionState(): Promise<CameraPermissionState> {
+  try {
+    if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+      const status = await navigator.permissions.query({
+        name: 'camera' as PermissionName,
+      });
+      if (status.state === 'granted') {
+        writeRememberedCameraGrant(true);
+        return 'granted';
+      }
+      if (status.state === 'denied') {
+        writeRememberedCameraGrant(false);
+        return 'denied';
+      }
+      if (status.state === 'prompt') {
+        return 'prompt';
+      }
+    }
+  } catch {
+    // Older Edge/Safari builds may reject querying 'camera'
+  }
+  return readRememberedCameraGrant() ? 'granted' : 'unknown';
+}
+
+let inFlightLabelUnlock: Promise<void> | null = null;
+
+async function acquireProbeStreamIfOwner(
+  constraints: MediaStreamConstraints
+): Promise<{ stream: MediaStream | null; owned: boolean }> {
+  if (!navigator.mediaDevices?.getUserMedia) return { stream: null, owned: false };
+  if (inFlightLabelUnlock) {
+    try {
+      await inFlightLabelUnlock;
+    } catch {
+      // ignore error from earlier probe; caller re-enumerates safely
+    }
+    return { stream: null, owned: false };
+  }
+
+  let resolveUnlock: () => void = () => {};
+  inFlightLabelUnlock = new Promise<void>((resolve) => {
+    resolveUnlock = resolve;
+  });
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    writeRememberedCameraGrant(true);
+    return { stream, owned: true };
+  } finally {
+    inFlightLabelUnlock = null;
+    resolveUnlock();
+  }
+}
+
+export async function enumerateKioskCameras(
+  unlockLabels = true
+): Promise<{ cameras: VideoInputDescriptor[]; permissionError?: string }> {
+  if (!navigator.mediaDevices?.enumerateDevices) {
+    return {
+      cameras: [],
+      permissionError: 'مرورگر از شناسایی لیست دوربین‌ها پشتیبانی نمی‌کند',
+    };
+  }
+
+  let probeStream: MediaStream | null = null;
+  try {
+    let devices = await navigator.mediaDevices.enumerateDevices();
+    let videoInputs: VideoInputDescriptor[] = devices
+      .filter((d) => d.kind === 'videoinput')
+      .map((d) => ({ deviceId: d.deviceId, label: d.label, groupId: d.groupId }));
+
+    const hasReadableLabels = videoInputs.some((d) => Boolean(d.label.trim()));
+    if (hasReadableLabels) {
+      writeRememberedCameraGrant(true);
+      return { cameras: videoInputs };
+    }
+
+    const hasGetUserMedia = typeof navigator.mediaDevices.getUserMedia === 'function';
+    if (unlockLabels && !hasReadableLabels && hasGetUserMedia) {
+      const permState = await queryCameraPermissionState();
+      if (permState === 'denied') {
+        return {
+          cameras: videoInputs,
+          permissionError: 'دسترسی به دوربین در مرورگر مسدود شده است. لطفاً از تنظیمات مرورگر آن را مجاز کنید.',
+        };
+      }
+      try {
+        const probe = await acquireProbeStreamIfOwner({
+          video: true,
+          audio: false,
+        });
+        probeStream = probe.owned ? probe.stream : null;
+        devices = await navigator.mediaDevices.enumerateDevices();
+        videoInputs = devices
+          .filter((d) => d.kind === 'videoinput')
+          .map((d) => ({ deviceId: d.deviceId, label: d.label, groupId: d.groupId }));
+      } catch (err) {
+        if (err instanceof Error && err.name === 'NotAllowedError') {
+          writeRememberedCameraGrant(false);
+        }
+        return {
+          cameras: videoInputs,
+          permissionError:
+            err instanceof Error ? err.message : 'دسترسی به دوربین‌ها توسط مرورگر رد شد',
+        };
+      } finally {
+        stopStream(probeStream);
+      }
+    }
+
+    return { cameras: videoInputs };
+  } catch (err) {
+    stopStream(probeStream);
+    return {
+      cameras: [],
+      permissionError:
+        err instanceof Error ? err.message : 'خطا در دریافت لیست دوربین‌های سیستم',
+    };
+  }
 }
 
 interface NativeFaceDetectorLike {
@@ -99,7 +247,16 @@ async function openVideoStreamByDeviceId(
  * - External connected USB webcam for National ID card (madrakStream)
  */
 export async function openDualKioskCameras(
-  config: Pick<GateConfig, 'faceCameraIndex' | 'madrakCameraIndex' | 'swapDualCameras'>
+  config: Pick<
+    GateConfig,
+    | 'faceCameraIndex'
+    | 'madrakCameraIndex'
+    | 'swapDualCameras'
+    | 'faceCameraDeviceId'
+    | 'madrakCameraDeviceId'
+    | 'faceCameraLabel'
+    | 'madrakCameraLabel'
+  >
 ): Promise<OpenedDualCameras> {
   if (!navigator.mediaDevices?.getUserMedia || !navigator.mediaDevices?.enumerateDevices) {
     return {
@@ -107,6 +264,9 @@ export async function openDualKioskCameras(
       madrakStream: null,
       faceLabel: '',
       madrakLabel: '',
+      faceDeviceId: '',
+      madrakDeviceId: '',
+      availableCameras: [],
       cameraCount: 0,
       autoDetectedLabels: false,
       permissionError: 'مرورگر از دسترسی مستقیم دوربین پشتیبانی نمی‌کند',
@@ -121,12 +281,30 @@ export async function openDualKioskCameras(
       .map((d) => ({ deviceId: d.deviceId, label: d.label, groupId: d.groupId }));
 
     const hasReadableLabels = videoInputs.some((d) => Boolean(d.label.trim()));
-    if (!hasReadableLabels) {
+    if (hasReadableLabels) {
+      writeRememberedCameraGrant(true);
+    } else {
+      const permState = await queryCameraPermissionState();
+      if (permState === 'denied') {
+        return {
+          faceStream: null,
+          madrakStream: null,
+          faceLabel: '',
+          madrakLabel: '',
+          faceDeviceId: '',
+          madrakDeviceId: '',
+          availableCameras: videoInputs,
+          cameraCount: videoInputs.length,
+          autoDetectedLabels: false,
+          permissionError: 'دسترسی به دوربین در مرورگر مسدود شده است. لطفاً دسترسی را مجاز کنید.',
+        };
+      }
       // Request one video stream first so Chromium/Edge unlocks hardware device labels & IDs
-      initialProbeStream = await navigator.mediaDevices.getUserMedia({
+      const probe = await acquireProbeStreamIfOwner({
         video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
         audio: false,
       });
+      initialProbeStream = probe.owned ? probe.stream : null;
       devices = await navigator.mediaDevices.enumerateDevices();
       videoInputs = devices
         .filter((d) => d.kind === 'videoinput')
@@ -137,18 +315,30 @@ export async function openDualKioskCameras(
       faceCameraIndex: config.faceCameraIndex,
       madrakCameraIndex: config.madrakCameraIndex,
       swapDualCameras: config.swapDualCameras,
+      faceCameraDeviceId: config.faceCameraDeviceId,
+      madrakCameraDeviceId: config.madrakCameraDeviceId,
+      faceCameraLabel: config.faceCameraLabel,
+      madrakCameraLabel: config.madrakCameraLabel,
     });
 
     let faceStream: MediaStream | null = null;
     const probeTrackId = initialProbeStream?.getVideoTracks()[0]?.getSettings()?.deviceId;
 
-    if (selection.faceDevice?.deviceId && probeTrackId === selection.faceDevice.deviceId) {
+    if (
+      initialProbeStream &&
+      ((selection.faceDevice?.deviceId && probeTrackId === selection.faceDevice.deviceId) ||
+        videoInputs.length <= 1)
+    ) {
       faceStream = initialProbeStream;
       initialProbeStream = null;
     } else {
       stopStream(initialProbeStream);
       initialProbeStream = null;
       faceStream = await openVideoStreamByDeviceId(selection.faceDevice?.deviceId, 'user');
+    }
+
+    if (faceStream) {
+      writeRememberedCameraGrant(true);
     }
 
     let madrakStream: MediaStream | null = null;
@@ -170,6 +360,15 @@ export async function openDualKioskCameras(
         selection.madrakDevice?.label ||
         madrakStream?.getVideoTracks()[0]?.label ||
         (madrakStream ? 'وب‌کم کارت ملی' : ''),
+      faceDeviceId:
+        selection.faceDevice?.deviceId ||
+        faceStream?.getVideoTracks()[0]?.getSettings()?.deviceId ||
+        '',
+      madrakDeviceId:
+        selection.madrakDevice?.deviceId ||
+        madrakStream?.getVideoTracks()[0]?.getSettings()?.deviceId ||
+        '',
+      availableCameras: videoInputs,
       cameraCount: selection.cameraCount,
       autoDetectedLabels: selection.autoDetectedLabels,
     };
@@ -180,6 +379,9 @@ export async function openDualKioskCameras(
       madrakStream: null,
       faceLabel: '',
       madrakLabel: '',
+      faceDeviceId: '',
+      madrakDeviceId: '',
+      availableCameras: [],
       cameraCount: 0,
       autoDetectedLabels: false,
       permissionError:
@@ -233,7 +435,8 @@ function drawRotatedVideoToCanvas(
 export async function evaluateLiveFaceVideoFrame(
   video: HTMLVideoElement,
   faceCenterThreshold: number,
-  faceRotationDeg = 0
+  faceRotationDeg = 0,
+  mirrorX = true
 ): Promise<FaceQualityCheck> {
   if (!video || video.videoWidth < 16 || video.videoHeight < 16) {
     return {
@@ -256,7 +459,7 @@ export async function evaluateLiveFaceVideoFrame(
   const analysisH = swap ? ANALYSIS_LONG : ANALYSIS_SHORT;
 
   const canvas = document.createElement('canvas');
-  const ctx = drawRotatedVideoToCanvas(video, canvas, norm, true, analysisW, analysisH);
+  const ctx = drawRotatedVideoToCanvas(video, canvas, norm, mirrorX, analysisW, analysisH);
   if (!ctx) {
     return analyzeFaceFrameData([], analysisW, analysisH, faceCenterThreshold);
   }
@@ -288,7 +491,8 @@ export function captureSharpFaceCandidate(
   video: HTMLVideoElement,
   frameIndex: number,
   detectedRect: FaceRect | null,
-  faceRotationDeg = 0
+  faceRotationDeg = 0,
+  mirrorX = true
 ): CapturedFaceCandidate {
   const norm = normalizeCameraRotationDeg(faceRotationDeg);
   const swap = norm === 90 || norm === 270;
@@ -300,7 +504,7 @@ export function captureSharpFaceCandidate(
   const analysisH = swap ? ANALYSIS_LONG : ANALYSIS_SHORT;
 
   const fullCanvas = document.createElement('canvas');
-  drawRotatedVideoToCanvas(video, fullCanvas, norm, true, outW, outH);
+  drawRotatedVideoToCanvas(video, fullCanvas, norm, mirrorX, outW, outH);
 
   // Crop tightly around detected face (with padding) when available, else center oval
   let cx: number;
@@ -374,7 +578,8 @@ export function evaluateLiveMadrakVideoFrame(
 
 export function captureMadrakImagesFromVideo(
   video: HTMLVideoElement,
-  rotationDeg: number
+  rotationDeg: number,
+  mirrorX = false
 ): { fullDataUrl: string; cropDataUrl: string; sharpness: number } {
   const norm = normalizeCameraRotationDeg(rotationDeg);
   const swap = norm === 90 || norm === 270;
@@ -384,7 +589,7 @@ export function captureMadrakImagesFromVideo(
   const outH = swap ? rawW : rawH;
 
   const fullCanvas = document.createElement('canvas');
-  drawRotatedVideoToCanvas(video, fullCanvas, norm, false, outW, outH);
+  drawRotatedVideoToCanvas(video, fullCanvas, norm, mirrorX, outW, outH);
 
   // Crop National ID portrait/photo region (adaptive center/right card photo band)
   const cropCanvas = document.createElement('canvas');

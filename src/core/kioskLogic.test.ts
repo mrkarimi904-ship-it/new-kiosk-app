@@ -1,11 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ALLOWED_PERSISTABLE_ENV_KEYS,
   DEFAULT_CONFIG,
   analyzeDocumentSlotFrame,
   analyzeFaceFrameData,
   autoNormalizeCardAngle,
+  buildAuthenticatedSignalRHubUrl,
+  buildCameraConfigFingerprint,
+  buildCameraEnvUpdates,
+  buildClientHealthStatusString,
   buildDerivedConfigFromIp,
+  buildDevicePingUrl,
+  buildHelpRequestAnnouncementText,
+  buildKioskAuthHeaders,
   buildKioskBranchesUrl,
   buildKioskCompareUrl,
   buildKioskConfigUrl,
@@ -13,32 +21,49 @@ import {
   buildKioskFast2Url,
   buildKioskFastEntryUrl,
   buildKioskHealthUrl,
+  buildKioskHelpRequestFallbackUrl,
+  buildKioskHelpRequestPayload,
+  buildKioskHelpRequestUrl,
   buildKioskLivenessUrl,
+  buildKioskNormalNoCompareUrl,
   buildKioskOpenGateUrl,
   buildKioskPreRegisterUrl,
+  buildKioskPreSelectVisitUrl,
   buildKioskQueueUrl,
   buildKioskTrafficEntryUrl,
   buildKioskTrafficModeUrl,
   buildKioskVerifyUrl,
+  buildLegacyCompareUrls,
+  buildLegacyLivenessUrls,
   buildOpenGateUrl,
   buildPreRegisterPayload,
   buildSignalRHubUrl,
   buildTouchCompanions,
   buildTrafficEntryPayload,
+  buildUiDataBranchNameUrl,
   buildUploadUrl,
   classifyDocumentSignature,
   computeFrameHistogramSimilarity,
   decideOpenGateTransition,
   decidePrintIsolation,
+  enqueueOfflineRetryEvent,
+  extractGateKeyFromRequest,
   extractServerIp,
+  formatKioskHttpErrorFa,
   formatRoomLabel,
   generateAppConfigXml,
   getBranchVisualMeta,
   getCameraVideoRotationClasses,
   getPersianDateTime,
   getTimeNow,
+  getTrafficModeDefaults,
+  getTrafficModeLabel,
   hasExplicitTrafficModeField,
+  hasStreamLiveVideoTrack,
   isConfigValid,
+  isEntryResponseGateOpeningSuccess,
+  isGateEntryUpstreamUrl,
+  isHostAllowedForKioskKey,
   normalizeCameraRotationDeg,
   normalizeKioskBranch,
   normalizeScorePercent,
@@ -47,29 +72,45 @@ import {
   isFaceCentered,
   isFrameCorrupted,
   isTouchDebounced,
+  isWithinQuietHours,
   matchDocumentLayoutFeatures,
   mergeWindowsRuntimeOverrides,
   normalizeRotation,
   parseAppConfigXml,
   parseEnvGateNumber,
   parseEnvRuntimeOverrides,
+  parseKioskHelpRequestResponse,
   parseKioskLaunchOptions,
+  parseRawEnvSecretValue,
   parseSignalRTrafficModeEvent,
   parseTrafficEntryResponse,
   parseVerificationResponse,
   parseViewFromHash,
+  pruneExpiredOfflineEvents,
+  redactKioskKeyFromText,
+  requiresKioskApiKeyHeader,
+  resolveCameraFailoverMode,
   resolveEffectiveTrafficMode,
   rotateCameraStep90,
+  sanitizeKioskSecretValue,
+  sanitizeReceiptForPrint,
   selectDualKioskCameras,
+  shouldFallbackAfterEntryStatus,
   selectSharpestFrame,
   shouldAutoTriggerGuardAlert,
+  shouldDisableEndpointAfterStatus,
+  shouldPerformNightlyRefresh,
   toPersianNumbers,
+  upsertEnvFileContent,
   validateBiometricPackageInputs,
   viewToHash,
 } from './kioskLogic';
 
 test('new /api/Kiosk/* endpoint builders produce exact paths and query params', () => {
-  assert.equal(buildKioskConfigUrl(DEFAULT_CONFIG), 'http://192.168.2.250:8080/api/Kiosk/Config');
+  assert.equal(
+    buildKioskConfigUrl(DEFAULT_CONFIG),
+    'http://192.168.2.250:8080/api/Kiosk/Config?gateNumber=1&gn=1&deviceId=kiosk-1&kioskId=kiosk-1'
+  );
   assert.equal(buildKioskBranchesUrl(DEFAULT_CONFIG), 'http://192.168.2.250:8080/api/Kiosk/Branches');
   assert.equal(buildKioskLivenessUrl(DEFAULT_CONFIG), 'http://192.168.2.250:8080/api/Kiosk/Liveness');
   assert.equal(
@@ -425,7 +466,7 @@ test('dad_back payload compatibility: score scaling, nested recordId, availableS
 test('TrafficMode and TrafficEntry builders, normalizers, and parsers handle normal, fast_1, and fast_2', () => {
   assert.equal(
     buildKioskTrafficModeUrl(DEFAULT_CONFIG),
-    'http://192.168.2.250:8080/api/Kiosk/TrafficMode?gateNumber=1'
+    'http://192.168.2.250:8080/api/Kiosk/TrafficMode?gateNumber=1&gn=1&deviceId=kiosk-1'
   );
   assert.equal(
     buildKioskTrafficEntryUrl(DEFAULT_CONFIG),
@@ -782,8 +823,14 @@ test('normalizeCameraRotationDeg, rotateCameraStep90, getCameraVideoRotationClas
   assert.equal(rotateCameraStep90(270, 90), 0);
   assert.equal(rotateCameraStep90(0, -90), 270);
 
-  assert.match(getCameraVideoRotationClasses(90, 'cover-fullscreen'), /rotate-90/);
-  assert.match(getCameraVideoRotationClasses(-90, 'contain-frame'), /rotate-\[270deg\]/);
+  assert.equal(getCameraVideoRotationClasses(0, 'cover-fullscreen'), 'kiosk-cam-cover-0');
+  assert.equal(getCameraVideoRotationClasses(90, 'cover-fullscreen'), 'kiosk-cam-cover-90');
+  assert.equal(getCameraVideoRotationClasses(180, 'cover-fullscreen'), 'kiosk-cam-cover-180');
+  assert.equal(getCameraVideoRotationClasses(-90, 'cover-fullscreen'), 'kiosk-cam-cover-270');
+  assert.equal(getCameraVideoRotationClasses(0, 'contain-frame'), 'kiosk-cam-contain-0');
+  assert.equal(getCameraVideoRotationClasses(90, 'contain-frame'), 'kiosk-cam-contain-90');
+  assert.equal(getCameraVideoRotationClasses(180, 'contain-frame'), 'kiosk-cam-contain-180');
+  assert.equal(getCameraVideoRotationClasses(-90, 'contain-frame'), 'kiosk-cam-contain-270');
 
   const devices = [
     { deviceId: 'cam-usb', label: 'Logitech C270 USB Webcam', groupId: 'g1' },
@@ -1060,8 +1107,968 @@ test('Fast1/Fast2/FastEntry/SignalR builders and parseSignalRTrafficModeEvent en
   assert.equal(unrelatedMsg.appliesToGate, false);
 });
 
+test('normal_no_match traffic mode is normalized, defaulted, promoted from requiresFaceCompare=false, and supported via SignalR, URL, App.config, and .env', () => {
+  // Aliases & Persian names (must NOT be misclassified as normal)
+  assert.equal(normalizeTrafficModeValue('normal_no_match'), 'normal_no_match');
+  assert.equal(normalizeTrafficModeValue('normal-no-match'), 'normal_no_match');
+  assert.equal(normalizeTrafficModeValue('no_match'), 'normal_no_match');
+  assert.equal(normalizeTrafficModeValue('skip_compare'), 'normal_no_match');
+  assert.equal(normalizeTrafficModeValue(3), 'normal_no_match');
+  assert.equal(normalizeTrafficModeValue('3'), 'normal_no_match');
+  assert.equal(normalizeTrafficModeValue('معمولی بدون تطبیق'), 'normal_no_match');
+  assert.equal(normalizeTrafficModeValue('بدون تطابق'), 'normal_no_match');
 
+  // Defaults require BOTH face + ID card, NO face compare, prints ticket, opens gate immediately
+  const defaults = getTrafficModeDefaults('normal_no_match', 4);
+  assert.equal(defaults.gateNumber, 4);
+  assert.equal(defaults.kioskTrafficMode, 'normal_no_match');
+  assert.equal(defaults.modeCode, 3);
+  assert.equal(defaults.requiresFaceCapture, true);
+  assert.equal(defaults.requiresIdCard, true);
+  assert.equal(defaults.requiresFaceCompare, false);
+  assert.equal(defaults.printsTurnTicket, true);
+  assert.equal(defaults.opensGateImmediately, true);
 
+  // Label contains Persian name
+  assert.ok(getTrafficModeLabel('normal_no_match').includes('معمولی بدون تطبیق'));
+
+  // Server payload with normal + requiresFaceCompare: false promotes automatically to normal_no_match
+  const promoted = normalizeTrafficModeResponse(
+    {
+      gateNumber: 2,
+      kioskTrafficMode: 'normal',
+      requiresIdCard: true,
+      requiresFaceCapture: true,
+      requiresFaceCompare: false,
+    },
+    2
+  );
+  assert.equal(promoted.kioskTrafficMode, 'normal_no_match');
+  assert.equal(promoted.requiresIdCard, true);
+  assert.equal(promoted.requiresFaceCapture, true);
+  assert.equal(promoted.requiresFaceCompare, false);
+
+  // SignalR live event switching to normal_no_match
+  const srEvent = parseSignalRTrafficModeEvent(
+    'KIOSK_TRAFFIC_MODE_CHANGED',
+    [{ kioskTrafficMode: 'normal_no_match', modeCode: 3, applyToAll: true }],
+    1
+  );
+  assert.equal(srEvent.matched, true);
+  assert.equal(srEvent.appliesToGate, true);
+  assert.equal(srEvent.config?.kioskTrafficMode, 'normal_no_match');
+  assert.equal(srEvent.config?.requiresIdCard, true);
+  assert.equal(srEvent.config?.requiresFaceCompare, false);
+
+  // URL query, App.config, and .env overrides (both normal_no_match and backend normal_no_compare)
+  const launch = parseKioskLaunchOptions('?kiosk=1&gate=2&mode=normal_no_compare');
+  assert.equal(launch.trafficMode, 'normal_no_match');
+  assert.equal(parseKioskLaunchOptions('?mode=normal_no_match').trafficMode, 'normal_no_match');
+
+  const xmlCfg = parseAppConfigXml(
+    `<configuration><appSettings><add key="trafficMode" value="normal_no_compare" /></appSettings></configuration>`
+  );
+  assert.equal(xmlCfg.trafficMode, 'normal_no_match');
+
+  const envCfg = parseEnvRuntimeOverrides('GATE_NUMBER=3\nTRAFFIC_MODE=normal_no_compare\n');
+  assert.equal(envCfg.trafficMode, 'normal_no_match');
+
+  // Dedicated backend endpoint URL builder
+  assert.equal(
+    buildKioskNormalNoCompareUrl({
+      kioskApiBase: 'http://192.168.2.250:8080',
+      signalServer: 'http://192.168.2.250:8080/message',
+      gateNumber: '2',
+    }),
+    'http://192.168.2.250:8080/api/Kiosk/NormalNoCompare?gn=2'
+  );
+
+  // SignalR per-gate event using backend's gateNumbers field and normal_no_compare
+  const perGateNoCompare = parseSignalRTrafficModeEvent(
+    'KIOSK_TRAFFIC_MODE_CHANGED',
+    [{ kioskTrafficMode: 'normal_no_compare', modeCode: 3, applyToAll: false, gateNumbers: [1, 2] }],
+    2
+  );
+  assert.equal(perGateNoCompare.matched, true);
+  assert.equal(perGateNoCompare.appliesToGate, true);
+  assert.equal(perGateNoCompare.config?.kioskTrafficMode, 'normal_no_match');
+
+  const perGateNoCompareMiss = parseSignalRTrafficModeEvent(
+    'KIOSK_TRAFFIC_MODE_CHANGED',
+    [{ kioskTrafficMode: 'normal_no_compare', modeCode: 3, applyToAll: false, gateNumbers: [1, 2] }],
+    4
+  );
+  assert.equal(perGateNoCompareMiss.appliesToGate, false);
+
+  // POST /api/Kiosk/NormalNoCompare response with matched=false, gateControlOwner='server', kioskShouldOpenGate=false
+  const noCompareVerify = parseVerificationResponse(
+    JSON.stringify({
+      ok: true,
+      matched: false,
+      kioskTrafficMode: 'normal_no_compare',
+      modeCode: 3,
+      turnNumber: 1502,
+      entryId: 88,
+      gateOpened: true,
+      gateControlOwner: 'server',
+      kioskShouldOpenGate: false,
+    })
+  );
+  assert.equal(noCompareVerify.kind, 'approved');
+  assert.equal(noCompareVerify.ticketNumber, '1502');
+  assert.equal(noCompareVerify.trafficMode, 'normal_no_match');
+  assert.equal(noCompareVerify.gateOpened, true);
+
+  // parseTrafficEntryResponse respects gateControlOwner='server' and kioskShouldOpenGate=false
+  const serverOwnedEntry = parseTrafficEntryResponse({
+    ok: true,
+    turnNumber: 1503,
+    kioskTrafficMode: 'normal_no_compare',
+    modeCode: 3,
+    gateControlOwner: 'server',
+    kioskShouldOpenGate: false,
+  });
+  assert.equal(serverOwnedEntry.ok, true);
+  assert.equal(serverOwnedEntry.trafficMode, 'normal_no_match');
+  assert.equal(serverOwnedEntry.shouldOpenGate, false);
+});
+
+test('HelpRequest endpoint URL, server speaker announcement text, payload, and response parser', () => {
+  const cfg = {
+    kioskApiBase: 'http://192.168.2.250:8080',
+    signalServer: 'http://192.168.2.250:8080/message',
+    gateNumber: '2',
+  };
+  assert.equal(
+    buildKioskHelpRequestUrl(cfg),
+    'http://192.168.2.250:8080/api/Kiosk/HelpRequest?gateNumber=2&gn=2'
+  );
+  assert.equal(
+    buildHelpRequestAnnouncementText('2'),
+    'کیوسک شماره ۲ نیاز به یاری دارد.'
+  );
+  assert.equal(
+    buildHelpRequestAnnouncementText(3, { persianDigits: false }),
+    'کیوسک شماره 3 نیاز به یاری دارد.'
+  );
+
+  const payload = buildKioskHelpRequestPayload({
+    gateNumber: '2',
+    branchName: 'دادسرای انقلاب اسلامی تهران',
+    reason: 'visitor_button',
+    stage: 'detecting_face',
+    consecutiveFailures: 0,
+    requestedAt: '2026-12-17T22:00:00.000Z',
+  });
+  assert.equal(payload.gateNumber, 2);
+  assert.equal(payload.gn, 2);
+  assert.equal(payload.deviceId, 'DADBAN-GATE-2');
+  assert.equal(payload.speakOnServerSpeaker, true);
+  assert.equal(payload.announcementText, 'کیوسک شماره ۲ نیاز به یاری دارد.');
+  assert.equal(payload.announcementTextDigits, 'کیوسک شماره 2 نیاز به یاری دارد.');
+  assert.equal(payload.reason, 'visitor_button');
+
+  const parsedWrapped = parseKioskHelpRequestResponse({
+    Data: {
+      Ok: true,
+      Announced: true,
+      AnnouncementText: 'کیوسک شماره ۲ نیاز به یاری دارد.',
+      RequestId: 404,
+      Message: 'در بلندگوی سرور پخش شد',
+    },
+  });
+  assert.equal(parsedWrapped.ok, true);
+  assert.equal(parsedWrapped.announced, true);
+  assert.equal(parsedWrapped.announcementText, 'کیوسک شماره ۲ نیاز به یاری دارد.');
+  assert.equal(parsedWrapped.requestId, '404');
+});
+
+test('gate-entry deduplication guards prevent double server-side gate opening', () => {
+  // 1) isGateEntryUpstreamUrl matches all 7 gate-opening entry endpoints and excludes non-entry routes
+  for (const url of [
+    'http://192.168.2.250/api/Kiosk/Verify?gn=1&cm=Cart',
+    'http://192.168.2.250/api/Kiosk/NormalNoCompare?gn=2',
+    'http://192.168.2.250/api/Kiosk/Fast1?gn=1',
+    'http://192.168.2.250/api/Kiosk/Fast2?gn=3',
+    'http://192.168.2.250/api/Kiosk/FastEntry?gn=1',
+    'http://192.168.2.250/api/Kiosk/TrafficEntry?gn=1',
+    'http://192.168.2.250:8080/ImageUpload/upload?gn=1&cm=Cart',
+  ]) {
+    assert.equal(isGateEntryUpstreamUrl(url), true, `Expected entry URL: ${url}`);
+  }
+
+  for (const url of [
+    'http://192.168.2.250/api/Kiosk/Config?gn=1',
+    'http://192.168.2.250/api/Kiosk/TrafficMode?gateNumber=1',
+    'http://192.168.2.250/api/Kiosk/HelpRequest?gateNumber=1&gn=1',
+    'http://192.168.2.250/api/Kiosk/Branches',
+    'http://192.168.2.250/api/Kiosk/Health',
+    'http://192.168.2.250/api/Kiosk/OpenGate?gn=1',
+    'http://192.168.2.250/api/Kiosk/PreRegister',
+  ]) {
+    assert.equal(isGateEntryUpstreamUrl(url), false, `Expected non-entry URL: ${url}`);
+  }
+
+  // 2) extractGateKeyFromRequest prefers query param, then body, else '1'
+  assert.equal(extractGateKeyFromRequest('http://host/api/Kiosk/Verify?gn=4&cm=Cart'), '4');
+  assert.equal(extractGateKeyFromRequest('http://host/api/Kiosk/Fast2?gateNumber=2'), '2');
+  assert.equal(extractGateKeyFromRequest('http://host/api/Kiosk/Fast2', { gn: 5 }), '5');
+  assert.equal(extractGateKeyFromRequest('http://host/api/Kiosk/Fast2', { gateNumber: '3' }), '3');
+  assert.equal(extractGateKeyFromRequest('http://host/api/Kiosk/Fast2'), '1');
+
+  // 3) shouldFallbackAfterEntryStatus NEVER falls back on HTTP 2xx JSON, 400, 422, or 500
+  assert.equal(shouldFallbackAfterEntryStatus(200, '{"ok":true,"turnNumber":1055}'), false);
+  assert.equal(shouldFallbackAfterEntryStatus(200, '{"ok":true,"matched":false}'), false);
+  assert.equal(shouldFallbackAfterEntryStatus(400, '{"error":"bad request"}'), false);
+  assert.equal(shouldFallbackAfterEntryStatus(422, '{"error":"validation"}'), false);
+  assert.equal(shouldFallbackAfterEntryStatus(500, '{"error":"internal"}'), false);
+  assert.equal(shouldFallbackAfterEntryStatus(404, 'Not Found'), true);
+  assert.equal(shouldFallbackAfterEntryStatus(405, 'Method Not Allowed'), true);
+  assert.equal(shouldFallbackAfterEntryStatus(415, 'Unsupported Media Type'), true);
+  assert.equal(shouldFallbackAfterEntryStatus(200, '<!doctype html><html><body>404</body></html>'), true);
+
+  // 4) parseVerificationResponse with allowNoCompareApproval accepts NormalNoCompare responses even without echoed modeCode
+  const noCompareWithoutEcho = parseVerificationResponse(
+    JSON.stringify({
+      ok: true,
+      matched: false,
+      turnNumber: 1055,
+      gateOpened: true,
+    }),
+    { allowNoCompareApproval: true }
+  );
+  assert.equal(noCompareWithoutEcho.kind, 'approved');
+  assert.equal(noCompareWithoutEcho.ticketNumber, '1055');
+  assert.equal(noCompareWithoutEcho.gateOpened, true);
+
+  // Without allowNoCompareApproval (regular /Verify), matched:false stays mismatch_fail
+  const regularMismatch = parseVerificationResponse(
+    JSON.stringify({
+      ok: true,
+      matched: false,
+      turnNumber: 0,
+      gateOpened: false,
+      message: 'عدم تطابق چهره و تصویر مدرک',
+    })
+  );
+  assert.equal(regularMismatch.kind, 'mismatch_fail');
+
+  // 5) isEntryResponseGateOpeningSuccess distinguishes real gate-opening approvals from rejections
+  assert.equal(
+    isEntryResponseGateOpeningSuccess(
+      200,
+      JSON.stringify({ ok: true, matched: true, turnNumber: 1201, gateOpened: true }),
+      'http://192.168.2.250/api/Kiosk/Verify?gn=1'
+    ),
+    true
+  );
+  assert.equal(
+    isEntryResponseGateOpeningSuccess(
+      200,
+      JSON.stringify({ ok: true, matched: false, turnNumber: 1055, gateOpened: true }),
+      'http://192.168.2.250/api/Kiosk/NormalNoCompare?gn=1'
+    ),
+    true
+  );
+  assert.equal(
+    isEntryResponseGateOpeningSuccess(
+      200,
+      JSON.stringify({ ok: true, turnNumber: 2044, entryId: 91 }),
+      'http://192.168.2.250/api/Kiosk/Fast2?gn=1'
+    ),
+    true
+  );
+  assert.equal(
+    isEntryResponseGateOpeningSuccess(
+      200,
+      JSON.stringify({ ok: true, matched: false, turnNumber: 0, gateOpened: false, message: 'عدم تطابق چهره' }),
+      'http://192.168.2.250/api/Kiosk/Verify?gn=1'
+    ),
+    false
+  );
+  assert.equal(
+    isEntryResponseGateOpeningSuccess(
+      200,
+      JSON.stringify({ ok: true, matched: false, livenessLabel: 'spoof', gateOpened: false }),
+      'http://192.168.2.250/api/Kiosk/Verify?gn=1'
+    ),
+    false
+  );
+  assert.equal(
+    isEntryResponseGateOpeningSuccess(404, 'Not Found', 'http://192.168.2.250/api/Kiosk/Fast1?gn=1'),
+    false
+  );
+  assert.equal(
+    isEntryResponseGateOpeningSuccess(
+      200,
+      '<!doctype html><html><body>Not found</body></html>',
+      'http://192.168.2.250/api/Kiosk/Fast2?gn=1'
+    ),
+    false
+  );
+});
+
+test('default traffic mode is normal_no_match, all backend endpoints align, and camera settings + .env persistence are safe', () => {
+  // 1) Default traffic mode is normal_no_match (تردد معمولی بدون تطبیق)
+  assert.equal(DEFAULT_CONFIG.trafficMode, 'normal_no_match');
+
+  // 2) Secondary/legacy endpoint builders match backend contract table
+  assert.equal(
+    buildKioskPreSelectVisitUrl(DEFAULT_CONFIG),
+    'http://192.168.2.250:8080/api/Kiosk/PreSelectVisit'
+  );
+  assert.equal(
+    buildKioskHelpRequestFallbackUrl(DEFAULT_CONFIG),
+    'http://192.168.2.250:8080/Kiosk/HelpRequest?gateNumber=1&gn=1'
+  );
+  assert.equal(
+    buildDevicePingUrl(DEFAULT_CONFIG),
+    'http://192.168.2.250:8080/Device/Ping'
+  );
+  assert.deepEqual(buildLegacyLivenessUrls(DEFAULT_CONFIG), [
+    'http://192.168.2.250:8080/api/Microservices/liveness',
+    'http://192.168.2.250:8080/liveness',
+    'http://192.168.2.250:8080/liveness/',
+  ]);
+  assert.deepEqual(buildLegacyCompareUrls(DEFAULT_CONFIG), [
+    'http://192.168.2.250:8080/api/Microservices/compare',
+    'http://192.168.2.250:8080/upload',
+    'http://192.168.2.250:8080/upload/',
+  ]);
+
+  // 3) Dedicated camera settings route hash
+  assert.equal(parseViewFromHash('#kiosk-cameras'), 'kiosk_cameras');
+  assert.equal(parseViewFromHash('#cameras'), 'kiosk_cameras');
+  assert.equal(viewToHash('kiosk_cameras'), '#kiosk-cameras');
+
+  // 4) Explicit camera deviceId / label selection overrides auto heuristics
+  const cams = [
+    { deviceId: 'dev-a', label: 'Integrated Front Camera' },
+    { deviceId: 'dev-b', label: 'Logitech USB WebCam' },
+    { deviceId: 'dev-c', label: 'Overhead Document Scanner' },
+  ];
+  const explicitById = selectDualKioskCameras(cams, {
+    faceCameraDeviceId: 'dev-b',
+    madrakCameraDeviceId: 'dev-c',
+  });
+  assert.equal(explicitById.faceDevice?.deviceId, 'dev-b');
+  assert.equal(explicitById.madrakDevice?.deviceId, 'dev-c');
+
+  const explicitByLabel = selectDualKioskCameras(cams, {
+    faceCameraLabel: 'Logitech USB WebCam',
+    madrakCameraLabel: 'Overhead Document Scanner',
+  });
+  assert.equal(explicitByLabel.faceDevice?.deviceId, 'dev-b');
+  assert.equal(explicitByLabel.madrakDevice?.deviceId, 'dev-c');
+
+  // 5) parseEnvRuntimeOverrides parses new camera keys
+  const parsedCamEnv = parseEnvRuntimeOverrides(`
+    FACE_CAMERA_DEVICE_ID="dev-b"
+    MADRAK_CAMERA_DEVICE_ID="dev-c"
+    FACE_CAMERA_LABEL="Logitech USB WebCam"
+    MADRAK_CAMERA_LABEL="Overhead Document Scanner"
+    FACE_CAMERA_MIRROR=false
+    MADRAK_CAMERA_MIRROR=true
+    SWAP_DUAL_CAMERAS=true
+  `);
+  assert.equal(parsedCamEnv.faceCameraDeviceId, 'dev-b');
+  assert.equal(parsedCamEnv.madrakCameraDeviceId, 'dev-c');
+  assert.equal(parsedCamEnv.faceCameraLabel, 'Logitech USB WebCam');
+  assert.equal(parsedCamEnv.madrakCameraLabel, 'Overhead Document Scanner');
+  assert.equal(parsedCamEnv.faceCameraMirror, false);
+  assert.equal(parsedCamEnv.madrakCameraMirror, true);
+  assert.equal(parsedCamEnv.swapDualCameras, true);
+
+  // 6) upsertEnvFileContent respects strict allowlist and strips CR/LF injection
+  assert.equal(ALLOWED_PERSISTABLE_ENV_KEYS.has('GEMINI_API_KEY'), false);
+  assert.equal(ALLOWED_PERSISTABLE_ENV_KEYS.has('FACE_CAMERA_ROTATION'), true);
+
+  const initialEnv = '# Kiosk config\nPORT=3000\nFACE_CAMERA_ROTATION=90\nTRAFFIC_MODE="normal"\nGEMINI_API_KEY="keep-secret"\n';
+  const nextEnv = upsertEnvFileContent(initialEnv, {
+    FACE_CAMERA_ROTATION: 180,
+    TRAFFIC_MODE: 'fast_2',
+    FACE_CAMERA_LABEL: 'USB Cam\nINJECTED=1\r\nEVIL=true',
+    GEMINI_API_KEY: 'attempted-overwrite',
+    PORT: 9999,
+  });
+  assert.ok(nextEnv.includes('PORT=3000'));
+  assert.ok(nextEnv.includes('GEMINI_API_KEY="keep-secret"'));
+  assert.ok(nextEnv.includes('FACE_CAMERA_ROTATION=180'));
+  assert.ok(nextEnv.includes('TRAFFIC_MODE=fast_2'));
+  assert.equal(nextEnv.includes('\nINJECTED=1'), false);
+  assert.equal(nextEnv.includes('PORT=9999'), false);
+
+  const envMap = buildCameraEnvUpdates({
+    ...DEFAULT_CONFIG,
+    faceCameraRotation: 270,
+    madrakCameraRotationCart: -90,
+    faceCameraMirror: false,
+    madrakCameraMirror: true,
+    trafficMode: 'normal_no_match',
+  });
+  assert.equal(envMap.FACE_CAMERA_ROTATION, 270);
+  assert.equal(envMap.MADRAK_CAMERA_ROTATION_CART, 270);
+  assert.equal(envMap.FACE_CAMERA_MIRROR, false);
+  assert.equal(envMap.MADRAK_CAMERA_MIRROR, true);
+  assert.equal(envMap.TRAFFIC_MODE, 'normal_no_compare');
+});
+
+test('camera failover continues with single working camera and switches to fast_2 when both fail', () => {
+  // Stream track health helper
+  assert.equal(hasStreamLiveVideoTrack(null), false);
+  assert.equal(hasStreamLiveVideoTrack({ getVideoTracks: () => [] }), false);
+  assert.equal(hasStreamLiveVideoTrack({ getVideoTracks: () => [{ readyState: 'ended' }] }), false);
+  assert.equal(hasStreamLiveVideoTrack({ getVideoTracks: () => [{ readyState: 'live' }] }), true);
+
+  // Simulation mode never forces fast_2 even with zero physical cameras
+  const sim = resolveCameraFailoverMode({
+    configuredMode: 'normal_no_match',
+    hasFaceCamera: false,
+    hasMadrakCamera: false,
+    camerasProbed: true,
+    isLiveMode: false,
+  });
+  assert.equal(sim.effectiveMode, 'normal_no_match');
+  assert.equal(sim.failoverActive, false);
+  assert.equal(sim.reason, 'simulation');
+
+  // Pending initial probe holds configured mode
+  const pending = resolveCameraFailoverMode({
+    configuredMode: 'normal',
+    hasFaceCamera: false,
+    hasMadrakCamera: false,
+    camerasProbed: false,
+    isLiveMode: true,
+  });
+  assert.equal(pending.effectiveMode, 'normal');
+  assert.equal(pending.reason, 'probe_pending');
+
+  // Both healthy -> configured mode
+  const healthy = resolveCameraFailoverMode({
+    configuredMode: 'normal_no_match',
+    hasFaceCamera: true,
+    hasMadrakCamera: true,
+    camerasProbed: true,
+    isLiveMode: true,
+  });
+  assert.equal(healthy.effectiveMode, 'normal_no_match');
+  assert.equal(healthy.singleCameraMode, 'none');
+  assert.equal(healthy.failoverActive, false);
+  assert.equal(healthy.reason, 'all_ok');
+
+  // Card camera down, face camera healthy -> face_only (fast_1)
+  const faceOnly = resolveCameraFailoverMode({
+    configuredMode: 'normal_no_match',
+    hasFaceCamera: true,
+    hasMadrakCamera: false,
+    camerasProbed: true,
+    isLiveMode: true,
+  });
+  assert.equal(faceOnly.effectiveMode, 'fast_1');
+  assert.equal(faceOnly.singleCameraMode, 'face_only');
+  assert.equal(faceOnly.failoverActive, true);
+  assert.equal(faceOnly.reason, 'madrak_down_single_face');
+  assert.ok(faceOnly.logMessageFa);
+
+  // Face camera down, card camera healthy -> card_only (normal_no_match without face mismatch)
+  const cardOnly = resolveCameraFailoverMode({
+    configuredMode: 'normal',
+    hasFaceCamera: false,
+    hasMadrakCamera: true,
+    camerasProbed: true,
+    isLiveMode: true,
+  });
+  assert.equal(cardOnly.effectiveMode, 'normal_no_match');
+  assert.equal(cardOnly.singleCameraMode, 'card_only');
+  assert.equal(cardOnly.failoverActive, true);
+  assert.equal(cardOnly.reason, 'face_down_single_card');
+  assert.ok(cardOnly.logMessageFa);
+
+  // Both cameras down -> fast_2
+  const bothDown = resolveCameraFailoverMode({
+    configuredMode: 'normal_no_match',
+    hasFaceCamera: false,
+    hasMadrakCamera: false,
+    camerasProbed: true,
+    isLiveMode: true,
+  });
+  assert.equal(bothDown.effectiveMode, 'fast_2');
+  assert.equal(bothDown.singleCameraMode, 'none');
+  assert.equal(bothDown.failoverActive, true);
+  assert.equal(bothDown.reason, 'both_cameras_down_fast2');
+  assert.ok(bothDown.logMessageFa);
+
+  // Configured fast_2 doesn't trigger failover warning even when cameras are missing
+  const alreadyFast2 = resolveCameraFailoverMode({
+    configuredMode: 'fast_2',
+    hasFaceCamera: false,
+    hasMadrakCamera: false,
+    camerasProbed: true,
+    isLiveMode: true,
+  });
+  assert.equal(alreadyFast2.effectiveMode, 'fast_2');
+  assert.equal(alreadyFast2.failoverActive, false);
+});
+
+test('old-server-safe health fallback, offline queue TTL, quiet hours, and nightly refresh', () => {
+  // 404/405 disables missing endpoints quietly; 500/0 keeps retrying
+  assert.equal(shouldDisableEndpointAfterStatus(404), true);
+  assert.equal(shouldDisableEndpointAfterStatus(405), true);
+  assert.equal(shouldDisableEndpointAfterStatus(500), false);
+  assert.equal(shouldDisableEndpointAfterStatus(undefined), false);
+
+  // Health status string stays compact and clear
+  const statusStr = buildClientHealthStatusString({
+    hasFaceCamera: true,
+    hasMadrakCamera: false,
+    failoverReason: 'madrak_down_single_face',
+    effectiveMode: 'fast_1',
+    printerWarning: 'paper low',
+    online: true,
+  });
+  assert.ok(statusStr.includes('ONLINE'));
+  assert.ok(statusStr.includes('mode=fast_1'));
+  assert.ok(statusStr.includes('face=ok'));
+  assert.ok(statusStr.includes('card=down'));
+  assert.ok(statusStr.includes('printer=warn'));
+
+  // Quiet hours overnight and same-day ranges
+  assert.equal(isWithinQuietHours(new Date(2026, 0, 1, 23, 30), false, '22:00', '06:00'), false);
+  assert.equal(isWithinQuietHours(new Date(2026, 0, 1, 23, 30), true, '22:00', '06:00'), true);
+  assert.equal(isWithinQuietHours(new Date(2026, 0, 1, 5, 59), true, '22:00', '06:00'), true);
+  assert.equal(isWithinQuietHours(new Date(2026, 0, 1, 6, 0), true, '22:00', '06:00'), false);
+  assert.equal(isWithinQuietHours(new Date(2026, 0, 1, 13, 30), true, '13:00', '14:00'), true);
+  assert.equal(isWithinQuietHours(new Date(2026, 0, 1, 14, 0), true, '13:00', '14:00'), false);
+
+  // Nightly idle refresh triggers once per day only when idle inside 03:00-03:04
+  const at3am = new Date(2026, 5, 10, 3, 2);
+  const firstRefresh = shouldPerformNightlyRefresh({
+    now: at3am,
+    enabled: true,
+    lastRefreshDateKey: null,
+    isIdle: true,
+  });
+  assert.equal(firstRefresh.shouldRefresh, true);
+  assert.equal(firstRefresh.dateKey, '2026-06-10');
+  assert.equal(
+    shouldPerformNightlyRefresh({
+      now: at3am,
+      enabled: true,
+      lastRefreshDateKey: '2026-06-10',
+      isIdle: true,
+    }).shouldRefresh,
+    false
+  );
+  assert.equal(
+    shouldPerformNightlyRefresh({
+      now: at3am,
+      enabled: true,
+      lastRefreshDateKey: null,
+      isIdle: false,
+    }).shouldRefresh,
+    false
+  );
+
+  // Offline queue deduplicates health reports and prunes expired help requests
+  let queue = enqueueOfflineRetryEvent([], {
+    id: 'h1',
+    kind: 'health_report',
+    createdAtMs: 1000,
+    payload: { Status: 'old' },
+  });
+  queue = enqueueOfflineRetryEvent(queue, {
+    id: 'h2',
+    kind: 'health_report',
+    createdAtMs: 2000,
+    payload: { Status: 'new' },
+  });
+  assert.equal(queue.length, 1);
+  assert.equal(queue[0].id, 'h2');
+
+  queue = enqueueOfflineRetryEvent(queue, {
+    id: 'help-1',
+    kind: 'help_request',
+    createdAtMs: 2000,
+    payload: { reason: 'visitor_button' },
+  });
+  assert.equal(queue.length, 2);
+
+  // After 3 minutes, help_request (2-min TTL) expires while health_report (15-min TTL) remains
+  const after3Min = pruneExpiredOfflineEvents(queue, 2000 + 3 * 60 * 1000);
+  assert.equal(after3Min.length, 1);
+  assert.equal(after3Min[0].kind, 'health_report');
+});
+
+test('X-Kiosk-Key device auth covers all required kiosk, legacy, microservice, and SignalR endpoints while preventing secret leaks', () => {
+  const base = 'http://192.168.2.250:8080';
+  const trusted = [base];
+  const secretKey = 'test-dadban-kiosk-key-123';
+
+  // All required endpoints must match requiresKioskApiKeyHeader and attach X-Kiosk-Key on trusted host
+  const requiredPaths = [
+    '/api/Kiosk/Config?gateNumber=1',
+    '/api/Kiosk/TrafficMode?gateNumber=1',
+    '/api/Kiosk/Branches',
+    '/api/Kiosk/Liveness',
+    '/api/Kiosk/Compare?autoOpenGate=false',
+    '/api/Kiosk/Verify?gn=1&cm=Cart',
+    '/api/Kiosk/FastEntry?gn=1',
+    '/api/Kiosk/Fast1?gn=1',
+    '/api/Kiosk/Fast2?gn=1',
+    '/api/Kiosk/NormalNoCompare?gn=1',
+    '/api/Kiosk/PreRegister',
+    '/api/Kiosk/PreSelectVisit',
+    '/api/Kiosk/Queue/gq-154',
+    '/api/Kiosk/Health',
+    '/api/Kiosk/OpenGate?gateNumber=1',
+    '/api/Kiosk/HelpRequest?gateNumber=1',
+    '/Kiosk/HelpRequest?gateNumber=1',
+    '/ImageUpload/upload?gn=1&cm=Cart',
+    '/upload',
+    '/upload/',
+    '/liveness',
+    '/liveness/',
+    '/api/Microservices/compare',
+    '/api/Microservices/liveness',
+    '/Device/OpenGate?gateNumber=1',
+    '/message',
+    '/message/negotiate',
+  ];
+
+  for (const p of requiredPaths) {
+    const url = `${base}${p}`;
+    assert.equal(requiresKioskApiKeyHeader(url), true, `Expected auth header for ${p}`);
+    assert.deepEqual(
+      buildKioskAuthHeaders(url, secretKey, trusted),
+      { 'X-Kiosk-Key': secretKey, 'X-Api-Key': secretKey },
+      `Expected X-Kiosk-Key + X-Api-Key headers on ${p}`
+    );
+  }
+
+  // Anonymous endpoints (/Device/Ping, /UiData/BranchName) and non-kiosk routes must NOT require auth tokens
+  assert.equal(
+    buildUiDataBranchNameUrl({ kioskApiBase: base, signalServer: '' }),
+    `${base}/UiData/BranchName`
+  );
+  for (const anonPath of ['/Device/Ping', '/UiData/BranchName', '/public/status']) {
+    const url = `${base}${anonPath}`;
+    assert.equal(requiresKioskApiKeyHeader(url), false, `Expected anonymous endpoint ${anonPath}`);
+    assert.deepEqual(buildKioskAuthHeaders(url, secretKey, trusted, 'jwt.token.val'), {});
+  }
+
+  // Optional JWT auth works alone or alongside X-Kiosk-Key
+  const sampleJwt = 'eyJhbGciOiJIUzI1NiJ9.payload.sig';
+  assert.deepEqual(
+    buildKioskAuthHeaders(`${base}/api/Kiosk/Config`, '', trusted, sampleJwt),
+    { Authorization: `Bearer ${sampleJwt}` }
+  );
+  assert.deepEqual(
+    buildKioskAuthHeaders(`${base}/Device/OpenGate?gateNumber=1`, secretKey, trusted, `Bearer ${sampleJwt}`),
+    {
+      'X-Kiosk-Key': secretKey,
+      'X-Api-Key': secretKey,
+      Authorization: `Bearer ${sampleJwt}`,
+    }
+  );
+
+  // Empty API key (older servers without auth) must not attach empty header
+  assert.deepEqual(buildKioskAuthHeaders(`${base}/api/Kiosk/Config`, '', trusted), {});
+  assert.deepEqual(buildKioskAuthHeaders(`${base}/api/Kiosk/Config`, '   ', trusted), {});
+
+  // Untrusted host must NEVER receive the API key or JWT (prevents credential exfiltration)
+  assert.equal(isHostAllowedForKioskKey('https://evil.example/api/Kiosk/Config', trusted), false);
+  assert.deepEqual(
+    buildKioskAuthHeaders('https://evil.example/api/Kiosk/Config', secretKey, trusted, sampleJwt),
+    {}
+  );
+
+  // Local relay on different IP must not receive the Dadban server API key
+  assert.deepEqual(
+    buildKioskAuthHeaders('http://172.16.2.15/?Command(DriveRelay1,5000)', secretKey, trusted),
+    {}
+  );
+
+  // SignalR /message authentication attaches both ?kiosk_key= and X-Kiosk-Key while preserving query params
+  const srAuth = buildAuthenticatedSignalRHubUrl(
+    'http://192.168.2.250:8080/message?gateNumber=2',
+    secretKey,
+    trusted
+  );
+  assert.equal(srAuth.authenticated, true);
+  assert.equal(srAuth.headers['X-Kiosk-Key'], secretKey);
+  assert.equal(
+    srAuth.connectUrl,
+    `http://192.168.2.250:8080/message?gateNumber=2&kiosk_key=${secretKey}`
+  );
+
+  // SignalR /message also supports optional JWT via ?access_token= + Authorization: Bearer
+  const srJwt = buildAuthenticatedSignalRHubUrl(
+    'http://192.168.2.250:8080/message',
+    '',
+    trusted,
+    sampleJwt
+  );
+  assert.equal(srJwt.authenticated, true);
+  assert.equal(srJwt.headers.Authorization, `Bearer ${sampleJwt}`);
+  assert.equal(
+    srJwt.connectUrl,
+    `http://192.168.2.250:8080/message?access_token=${sampleJwt}`
+  );
+
+  // SignalR on untrusted host is NOT given key or JWT
+  const srUntrusted = buildAuthenticatedSignalRHubUrl(
+    'https://evil.example/message',
+    secretKey,
+    trusted,
+    sampleJwt
+  );
+  assert.equal(srUntrusted.authenticated, false);
+  assert.deepEqual(srUntrusted.headers, {});
+  assert.equal(srUntrusted.connectUrl, 'https://evil.example/message');
+
+  // Redaction masks kiosk_key, access_token, and Bearer JWT from logs and error strings
+  assert.equal(
+    redactKioskKeyFromText(`Failed to connect http://192.168.2.250:8080/message?gate=1&kiosk_key=${secretKey}&access_token=${sampleJwt}&x=2 Bearer ${sampleJwt}`),
+    'Failed to connect http://192.168.2.250:8080/message?gate=1&kiosk_key=[REDACTED]&access_token=[REDACTED]&x=2 Bearer [REDACTED]'
+  );
+
+  // Secret key must NEVER be writable via UI env-persistence endpoint or exposed in runtime overrides
+  assert.equal(ALLOWED_PERSISTABLE_ENV_KEYS.has('DADBAN_KIOSK_API_KEY'), false);
+  assert.equal(ALLOWED_PERSISTABLE_ENV_KEYS.has('DADBAN_KIOSK_JWT'), false);
+  const parsedOverrides = parseEnvRuntimeOverrides({
+    GATE_NUMBER: '2',
+    DADBAN_KIOSK_API_KEY: secretKey,
+    DADBAN_KIOSK_JWT: sampleJwt,
+  });
+  assert.equal(
+    JSON.stringify(parsedOverrides).includes(secretKey),
+    false,
+    'DADBAN_KIOSK_API_KEY must never appear in browser-facing runtime overrides'
+  );
+  assert.equal(
+    JSON.stringify(parsedOverrides).includes(sampleJwt),
+    false,
+    'DADBAN_KIOSK_JWT must never appear in browser-facing runtime overrides'
+  );
+});
+
+test('camera rotation fingerprint, NormalNoCompare ticket extraction, receipt print sanitization, and normal_no_match default', () => {
+  // 1) Empty / unspecified traffic mode defaults strictly to normal_no_match
+  assert.equal(DEFAULT_CONFIG.trafficMode, 'normal_no_match');
+  assert.equal(normalizeTrafficModeValue(undefined), 'normal_no_match');
+  assert.equal(normalizeTrafficModeValue(''), 'normal_no_match');
+  assert.equal(normalizeTrafficModeValue('normal'), 'normal');
+  assert.equal(
+    resolveEffectiveTrafficMode({
+      executionMode: 'live',
+      gateNumber: 1,
+      serverResult: null,
+    }).kioskTrafficMode,
+    'normal_no_match'
+  );
+
+  // 2) Camera config fingerprint changes whenever rotation/camera settings change
+  const fp90 = buildCameraConfigFingerprint({ faceCameraRotation: 90, madrakCameraRotationCart: -90 });
+  const fp180 = buildCameraConfigFingerprint({ faceCameraRotation: 180, madrakCameraRotationCart: -90 });
+  const fpNorm = buildCameraConfigFingerprint({ faceCameraRotation: 90, madrakCameraRotationCart: 270 });
+  assert.notEqual(fp90, fp180);
+  assert.equal(fp90, fpNorm);
+
+  // 3) NormalNoCompare responses with Persian no-compare phrasing ("تطبیق انجام نشد" / "عدم تطبیق") MUST still approve & extract ticket
+  const noCompareWithNegationText = parseVerificationResponse(
+    JSON.stringify({
+      ok: true,
+      matched: false,
+      kioskTrafficMode: 'normal_no_compare',
+      turnNumber: '۴۰۸',
+      message: 'ثبت تردد با موفقیت انجام شد (تطبیق انجام نشد — ارسال به باجه)',
+      gateOpened: true,
+    }),
+    { allowNoCompareApproval: true }
+  );
+  assert.equal(noCompareWithNegationText.kind, 'approved');
+  assert.equal(noCompareWithNegationText.ticketNumber, '408');
+
+  // 4) NormalNoCompare with turnNumber: 0 must fall back to nested queueRecord.turnNumber or entryId
+  const noCompareZeroTurn = parseVerificationResponse(
+    JSON.stringify({
+      ok: true,
+      matched: false,
+      turnNumber: 0,
+      entryId: 774,
+      queueRecord: { id: 'q-774', turnNumber: 205 },
+      message: 'عدم تطبیق خودکار — ارسال به باجه',
+    }),
+    { allowNoCompareApproval: true }
+  );
+  assert.equal(noCompareZeroTurn.kind, 'approved');
+  assert.equal(noCompareZeroTurn.ticketNumber, '205');
+
+  const noCompareEntryFallback = parseVerificationResponse(
+    JSON.stringify({
+      ok: true,
+      turnNumber: 0,
+      entryId: 912,
+      gateOpened: true,
+    }),
+    { allowNoCompareApproval: true }
+  );
+  assert.equal(noCompareEntryFallback.kind, 'approved');
+  assert.equal(noCompareEntryFallback.ticketNumber, '912');
+
+  // Explicit ok=false failure in NormalNoCompare must still reject
+  const noCompareFailed = parseVerificationResponse(
+    JSON.stringify({
+      ok: false,
+      error: 'خطا در ثبت تصویر مراجع',
+    }),
+    { allowNoCompareApproval: true }
+  );
+  assert.notEqual(noCompareFailed.kind, 'approved');
+
+  // 5) sanitizeReceiptForPrint cleans control characters and rejects empty/zero ticketNumber
+  assert.equal(sanitizeReceiptForPrint(null), null);
+  assert.equal(sanitizeReceiptForPrint({ ticketNumber: '' }), null);
+  assert.equal(sanitizeReceiptForPrint({ ticketNumber: '0' }), null);
+  const cleanReceipt = sanitizeReceiptForPrint({
+    ticketNumber: '1042\r\n',
+    branchName: 'دادسرای\tتهران',
+    gateNumber: '2',
+    jalaliDate: '1405/01/05',
+    timeStr: '10:30:15',
+    printerName: 'POS80',
+    departmentName: 'شعبه اول\nبازپرسی',
+    companionsCount: 3,
+  });
+  assert.ok(cleanReceipt);
+  assert.equal(cleanReceipt.ticketNumber, '1042');
+  assert.equal(cleanReceipt.branchName, 'دادسرای تهران');
+  assert.equal(cleanReceipt.departmentName, 'شعبه اول بازپرسی');
+  assert.equal(cleanReceipt.companionsCount, 3);
+});
+
+test('LAN host X-Kiosk-Key allowlist, Fast2/NormalNoCompare matched=false & nested queueRecord parsing, and formatKioskHttpErrorFa', () => {
+  const secretKey = 'test-kiosk-api-key-999';
+  const defaultTrusted = ['http://192.168.2.250:8080'];
+
+  // 1) Different private LAN IP, intranet hostname, and IIS subpath-prefixed routes STILL receive X-Kiosk-Key + X-Api-Key
+  assert.deepEqual(
+    buildKioskAuthHeaders('http://192.168.1.50:8080/api/Kiosk/Fast2?gn=1', secretKey, defaultTrusted),
+    { 'X-Kiosk-Key': secretKey, 'X-Api-Key': secretKey }
+  );
+  assert.deepEqual(
+    buildKioskAuthHeaders('http://10.20.30.40:5000/dadban/api/Kiosk/NormalNoCompare?gn=2', secretKey, defaultTrusted),
+    { 'X-Kiosk-Key': secretKey, 'X-Api-Key': secretKey }
+  );
+  assert.deepEqual(
+    buildKioskAuthHeaders('http://dadban-server:8080/api/ImageUpload/upload?gn=1', secretKey, defaultTrusted),
+    { 'X-Kiosk-Key': secretKey, 'X-Api-Key': secretKey }
+  );
+  assert.deepEqual(
+    buildKioskAuthHeaders('http://court.local:8080/api/Kiosk/TrafficMode?gn=1', secretKey, defaultTrusted),
+    { 'X-Kiosk-Key': secretKey, 'X-Api-Key': secretKey }
+  );
+  assert.deepEqual(
+    buildKioskAuthHeaders('http://127.0.0.1:8080/api/Kiosk/TrafficMode?gn=1', secretKey, defaultTrusted),
+    { 'X-Kiosk-Key': secretKey, 'X-Api-Key': secretKey }
+  );
+  // Untrusted public hosts remain blocked, and local relay commands remain headerless
+  assert.deepEqual(
+    buildKioskAuthHeaders('https://evil.example/api/Kiosk/Fast2?gn=1', secretKey, defaultTrusted),
+    {}
+  );
+  assert.deepEqual(
+    buildKioskAuthHeaders('http://172.16.2.15/?Command(DriveRelay1,5000)', secretKey, defaultTrusted),
+    {}
+  );
+
+  // 2) parseTrafficEntryResponse approves Fast2/Fast1/NormalNoCompare when matched=false without explicit ok
+  const fast2NoOk = parseTrafficEntryResponse({
+    matched: false,
+    turnNumber: 45,
+    gateOpened: true,
+    trafficMode: 'fast_2',
+  });
+  assert.equal(fast2NoOk.ok, true);
+  assert.equal(fast2NoOk.turnNumber, 45);
+  assert.equal(fast2NoOk.gateOpened, true);
+
+  // Nested queueRecord.turnNumber without top-level turnNumber or ok
+  const nestedQueueEntry = parseTrafficEntryResponse({
+    matched: false,
+    queueRecord: { turnNumber: 88, entryId: 12 },
+  });
+  assert.equal(nestedQueueEntry.ok, true);
+  assert.equal(nestedQueueEntry.turnNumber, 88);
+  assert.equal(nestedQueueEntry.entryId, 12);
+
+  // Explicit ok=false must still fail even if fields exist
+  const explicitFail = parseTrafficEntryResponse({
+    ok: false,
+    turnNumber: 0,
+    message: 'ظرفیت نوبت تکمیل شده است',
+  });
+  assert.equal(explicitFail.ok, false);
+  assert.equal(explicitFail.message, 'ظرفیت نوبت تکمیل شده است');
+
+  // 3) formatKioskHttpErrorFa gives clear Persian 401/403/400/500 messages, explains empty .env key, and redacts secrets
+  const err401 = formatKioskHttpErrorFa(401, '{"error":"Unauthorized"}');
+  assert.ok(err401.includes('۴۰۱'));
+  assert.ok(err401.includes('DADBAN_KIOSK_API_KEY'));
+
+  const errEmptyApiKey = formatKioskHttpErrorFa(400, '{"message":"ارسال api key الزامی است"}', 'empty');
+  assert.ok(errEmptyApiKey.includes('DADBAN_KIOSK_API_KEY'));
+  assert.ok(errEmptyApiKey.includes('خالی است'));
+
+  const err403 = formatKioskHttpErrorFa(403, '');
+  assert.ok(err403.includes('۴۰۳'));
+
+  const err400Json = formatKioskHttpErrorFa(400, '{"message":"شماره گیت نامعتبر است"}', 'sent');
+  assert.equal(err400Json, 'شماره گیت نامعتبر است (HTTP 400)');
+
+  const err500Redacted = formatKioskHttpErrorFa(500, 'Failed at http://10.0.0.1/message?kiosk_key=SUPERSECRET');
+  assert.equal(err500Redacted.includes('SUPERSECRET'), false);
+  assert.ok(err500Redacted.includes('[REDACTED]'));
+});
+
+test('parseRawEnvSecretValue preserves #, ==, backslashes, MY_* keys, strips invisible chars, and formatKioskHttpErrorFa surfaces 401 metadata', () => {
+  const keys = ['DADBAN_KIOSK_API_KEY', 'KIOSK_API_KEY'];
+
+  // 1) Unquoted `#` inside secret MUST NOT be truncated (unlike dotenv.parse)
+  const hashSecret = parseRawEnvSecretValue('DADBAN_KIOSK_API_KEY=Dadban#2026!Secret$99\r\n', keys);
+  assert.deepEqual(hashSecret, { keyName: 'DADBAN_KIOSK_API_KEY', value: 'Dadban#2026!Secret$99' });
+
+  // 2) Inline comment preceded by whitespace IS still stripped
+  const withComment = parseRawEnvSecretValue('DADBAN_KIOSK_API_KEY=Secret123 # server key\n', keys);
+  assert.deepEqual(withComment, { keyName: 'DADBAN_KIOSK_API_KEY', value: 'Secret123' });
+
+  // 3) Base64 padding `==` and double-quoted literal backslashes (no \n expansion!) are preserved
+  const base64Key = parseRawEnvSecretValue('DADBAN_KIOSK_API_KEY=YWJjZGVmMTIz==\n', keys);
+  assert.deepEqual(base64Key, { keyName: 'DADBAN_KIOSK_API_KEY', value: 'YWJjZGVmMTIz==' });
+
+  const quotedBackslash = parseRawEnvSecretValue('DADBAN_KIOSK_API_KEY="abc\\ndef#77"\n', keys);
+  assert.deepEqual(quotedBackslash, { keyName: 'DADBAN_KIOSK_API_KEY', value: 'abc\\ndef#77' });
+
+  // 4) Real user keys starting with MY_ are accepted; only explicit placeholders are rejected
+  assert.equal(sanitizeKioskSecretValue('MY_DADBAN_SECRET_2026'), 'MY_DADBAN_SECRET_2026');
+  assert.equal(sanitizeKioskSecretValue('MY_GEMINI_API_KEY'), '');
+  assert.equal(sanitizeKioskSecretValue('<DADBAN_KIOSK_API_KEY>'), '');
+
+  // 5) Invisible zero-width chars / BOM copied from editors are stripped cleanly
+  const zwnjKey = parseRawEnvSecretValue('\uFEFFDADBAN_KIOSK_API_KEY=\u200BRealKey99\u200C\r\n', keys);
+  assert.deepEqual(zwnjKey, { keyName: 'DADBAN_KIOSK_API_KEY', value: 'RealKey99' });
+
+  // 6) formatKioskHttpErrorFa preserves backend 401 Persian message + non-secret key metadata
+  const err401WithMeta = formatKioskHttpErrorFa(
+    401,
+    '{"message":"مقدار سکرت کیوسک با سرور یکسان نیست"}',
+    'sent',
+    'len=21, fp=a1b2c3d4, src=.env'
+  );
+  assert.ok(err401WithMeta.includes('مقدار سکرت کیوسک با سرور یکسان نیست'));
+  assert.ok(err401WithMeta.includes('len=21, fp=a1b2c3d4, src=.env'));
+  assert.ok(err401WithMeta.includes('۴۰۱'));
+});
 
 
 

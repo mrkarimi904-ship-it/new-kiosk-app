@@ -1,8 +1,8 @@
 export type KioskScreenVariant = 'express' | 'branch';
 
-export type KioskTrafficMode = 'normal' | 'fast_1' | 'fast_2';
+export type KioskTrafficMode = 'normal' | 'normal_no_match' | 'fast_1' | 'fast_2';
 
-export type ActiveView = 'kiosk_express' | 'kiosk_branch';
+export type ActiveView = 'kiosk_express' | 'kiosk_branch' | 'kiosk_cameras';
 
 export type AutoKioskStage =
   | 'fast_button_ready'
@@ -137,6 +137,9 @@ export interface KioskPublicConfig {
   minCompareScore: number;
   gateCount: number;
   serverTime: string;
+  kioskTrafficMode?: KioskTrafficMode;
+  modeCode?: number;
+  serverOnlyGateOpen?: boolean;
 }
 
 /**
@@ -159,7 +162,7 @@ export interface KioskTrafficModeConfig {
 export interface KioskTrafficEntryPayload {
   gateNumber: number;
   deviceId: string;
-  trafficMode: Exclude<KioskTrafficMode, 'normal'>;
+  trafficMode: 'fast_1' | 'fast_2';
   faceImageBase64?: string;
   faceFrameAddr?: string;
   livenessScore?: number;
@@ -180,6 +183,38 @@ export interface KioskTrafficEntryResponse {
   relayIp?: string;
   relayNum?: number;
   printedAt?: string;
+  message?: string;
+}
+
+export type KioskHelpRequestReason =
+  | 'visitor_button'
+  | 'consecutive_failures'
+  | 'timeout'
+  | 'relay_failure';
+
+/**
+ * Request payload sent to POST /api/Kiosk/HelpRequest?gateNumber={gn}&gn={gn}
+ * so the backend announces "کیوسک شماره {gateNumber} نیاز به یاری دارد" on the server speaker.
+ */
+export interface KioskHelpRequestPayload {
+  gateNumber: number;
+  gn: number;
+  deviceId: string;
+  branchName: string;
+  reason: KioskHelpRequestReason;
+  stage: string;
+  consecutiveFailures: number;
+  speakOnServerSpeaker: boolean;
+  announcementText: string;
+  announcementTextDigits: string;
+  requestedAt: string;
+}
+
+export interface KioskHelpRequestResponse {
+  ok: boolean;
+  announced: boolean;
+  announcementText?: string;
+  requestId?: string;
   message?: string;
 }
 
@@ -258,6 +293,12 @@ export interface GateConfig {
   faceCenterThreshold: number;
   faceCameraIndex: number;
   madrakCameraIndex: number;
+  faceCameraDeviceId?: string;
+  madrakCameraDeviceId?: string;
+  faceCameraLabel?: string;
+  madrakCameraLabel?: string;
+  faceCameraMirror?: boolean;
+  madrakCameraMirror?: boolean;
   openGateLocal: boolean;
   gateRelayAddress: string;
   branchName: string;
@@ -270,6 +311,10 @@ export interface GateConfig {
   trafficMode?: KioskTrafficMode;
   syncTrafficModeFromServer?: boolean;
   swapDualCameras?: boolean;
+  quietHoursEnabled?: boolean;
+  quietHoursStart?: string;
+  quietHoursEnd?: string;
+  autoNightlyRefresh?: boolean;
 }
 
 export interface FaceRect {

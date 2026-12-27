@@ -84,20 +84,6 @@ export function ThermalReceipt({
             {toPersianNumbers(receipt.ticketNumber)}
           </div>
 
-          {receipt.trackingCode && (
-            <div className="mt-1 font-mono text-[11px] font-bold text-slate-700 tabular-nums" dir="ltr">
-              {receipt.trackingCode}
-            </div>
-          )}
-
-          {(receipt.trafficMode === 'fast_1' || receipt.trafficMode === 'fast_2') && (
-            <div className="mx-auto mt-1.5 inline-block rounded border border-slate-400 bg-white px-2 py-0.5 text-[10px] font-extrabold text-slate-900">
-              {receipt.trafficMode === 'fast_1'
-                ? 'تردد سریع ۱ · فقط عکس چهره'
-                : 'تردد سریع ۲ · دریافت شماره'}
-            </div>
-          )}
-
           {(receipt.departmentName ||
             receipt.visitorName ||
             (receipt.companionsCount ?? 0) > 0) && (
@@ -191,9 +177,8 @@ export function ThermalReceipt({
                 )
               )}
             </div>
-            <div className="font-mono text-[10px] text-slate-500 tabular-nums">
-              گیت {toPersianNumbers(receipt.gateNumber)} · {receipt.printerName}
-              {receipt.queueRecordId ? ` · ${receipt.queueRecordId}` : ''}
+            <div className="text-[10px] font-semibold text-slate-500 tabular-nums">
+              گیت شماره {toPersianNumbers(receipt.gateNumber)}
             </div>
           </div>
         </div>
@@ -206,7 +191,7 @@ export function ThermalReceipt({
           className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-100 transition-colors hover:border-emerald-500/60 hover:bg-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/60"
         >
           <Printer className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-          <span>چاپ قبض ۶۰ میلی‌متری ({receipt.printerName})</span>
+          <span>چاپ برگه نوبت</span>
         </button>
       )}
     </div>
