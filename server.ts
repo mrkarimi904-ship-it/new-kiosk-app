@@ -155,22 +155,42 @@ function loadDiskEnvDetailed(): DiskEnvLoadResult {
         const literalKey = parseRawEnvSecretValue(raw, KIOSK_API_KEY_ENV_NAMES);
         if (literalKey) {
           merged[literalKey.keyName] = literalKey.value;
-          kioskApiKeyMatch = {
-            value: literalKey.value,
-            keyName: literalKey.keyName,
-            source: formatShortEnvSource(envPath),
-            fullPath: envPath,
-          };
+          const nextRank = KIOSK_API_KEY_ENV_NAMES.indexOf(
+            literalKey.keyName as (typeof KIOSK_API_KEY_ENV_NAMES)[number]
+          );
+          const currentRank = kioskApiKeyMatch
+            ? KIOSK_API_KEY_ENV_NAMES.indexOf(
+                kioskApiKeyMatch.keyName as (typeof KIOSK_API_KEY_ENV_NAMES)[number]
+              )
+            : Number.MAX_SAFE_INTEGER;
+          if (!kioskApiKeyMatch || (nextRank !== -1 && nextRank <= currentRank)) {
+            kioskApiKeyMatch = {
+              value: literalKey.value,
+              keyName: literalKey.keyName,
+              source: formatShortEnvSource(envPath),
+              fullPath: envPath,
+            };
+          }
         }
         const literalJwt = parseRawEnvSecretValue(raw, KIOSK_JWT_ENV_NAMES);
         if (literalJwt) {
           merged[literalJwt.keyName] = literalJwt.value;
-          kioskJwtMatch = {
-            value: literalJwt.value,
-            keyName: literalJwt.keyName,
-            source: formatShortEnvSource(envPath),
-            fullPath: envPath,
-          };
+          const nextRank = KIOSK_JWT_ENV_NAMES.indexOf(
+            literalJwt.keyName as (typeof KIOSK_JWT_ENV_NAMES)[number]
+          );
+          const currentRank = kioskJwtMatch
+            ? KIOSK_JWT_ENV_NAMES.indexOf(
+                kioskJwtMatch.keyName as (typeof KIOSK_JWT_ENV_NAMES)[number]
+              )
+            : Number.MAX_SAFE_INTEGER;
+          if (!kioskJwtMatch || (nextRank !== -1 && nextRank <= currentRank)) {
+            kioskJwtMatch = {
+              value: literalJwt.value,
+              keyName: literalJwt.keyName,
+              source: formatShortEnvSource(envPath),
+              fullPath: envPath,
+            };
+          }
         }
         const gateFromEnv = parseEnvGateNumber(raw);
         if (gateFromEnv) {
@@ -1836,6 +1856,7 @@ async function createServer() {
       const vite = await createViteServer({
         server: {
           middlewareMode: true,
+          allowedHosts: true,
           hmr: disableHmr ? false : undefined,
           watch: disableHmr ? null : undefined,
         },
